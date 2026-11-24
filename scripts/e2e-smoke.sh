@@ -121,8 +121,25 @@ ffmpeg -hide_banner -loglevel error -nostdin \
     "$SOURCE_DIR/index.m3u8" >"$RUNTIME_DIR/source.log" 2>&1 &
 SOURCE_PID=$!
 
-python3 -m http.server "$SOURCE_PORT" --bind 127.0.0.1 --directory "$SOURCE_DIR" \
-    >"$RUNTIME_DIR/http.log" 2>&1 &
+# Record the User-Agent received from the origin. The relay's Go HLS fetcher
+# must own every upstream request; seeing ffmpeg's Lavf user agent here would
+# mean the decoder has bypassed that boundary.
+python3 - "$SOURCE_DIR" "$SOURCE_PORT" "$RUNTIME_DIR/http.log" <<'PY' &
+import http.server
+import sys
+
+root, port, log_path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=root, **kwargs)
+
+    def log_message(self, format, *args):
+        with open(log_path, "a", encoding="utf-8") as log:
+            log.write("%s user-agent=%r\n" % (format % args, self.headers.get("User-Agent")))
+
+http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+PY
 HTTP_PID=$!
 
 wait_for_file "$SOURCE_DIR/index.m3u8" || fail "local HLS playlist was not generated"
@@ -184,6 +201,19 @@ done
 command_line=$(tr '\0' ' ' <"/proc/$FFMPEG_PID/cmdline")
 if [[ "$command_line" == *"change-me-source"* || "$command_line" == *"icecast://"* ]]; then
     fail "ffmpeg command line exposes Icecast credentials: $command_line"
+fi
+
+# Stop the origin briefly while its HLS generator continues. The Go cache must
+# keep serving the local playlist, so ffmpeg neither exits nor reconnects to
+# the origin. Then resume the origin and give the fetcher time to catch up.
+kill -STOP "$HTTP_PID"
+sleep 3
+kill -0 "$FFMPEG_PID" 2>/dev/null || fail "ffmpeg exited during upstream outage"
+kill -CONT "$HTTP_PID"
+sleep 4
+kill -0 "$FFMPEG_PID" 2>/dev/null || fail "ffmpeg exited after upstream recovery"
+if grep -q 'Lavf/' "$RUNTIME_DIR/http.log"; then
+    fail "origin observed an ffmpeg Lavf user agent; Go did not own all HLS requests"
 fi
 
 CAPTURE="$RUNTIME_DIR/capture.ogg"
