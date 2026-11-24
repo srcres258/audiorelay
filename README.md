@@ -12,25 +12,40 @@ upstream HTTP 4xx that prevents opening the input, stop instead of retrying.
 Structured logs are emitted to stderr and can be filtered with `-log-level`.
 
 Known gaps: listeners are disconnected whenever the pipeline restarts and
-players such as VLC for Android do not reconnect automatically. A brief
-connection-level upstream outage still terminates ffmpeg: its HLS demuxer
-has no retry for a failed playlist reload and does not receive the HTTP
-reconnect options for the playlist and segment requests it opens itself, so
-the relay can only shorten the resulting mount gap by restarting quickly.
-Upstream errors that only appear as ffmpeg stderr text are classified
-conservatively.
+players such as VLC for Android do not reconnect automatically. The relay
+currently starts the upstream fetch and transcoder regardless of listener
+count. The next lifecycle milestone is listener-aware on-demand upstream:
+keep the Icecast mount alive with a valid silent Ogg Opus source, start the
+real upstream only when a listener appears, and stop upstream fetching after
+the mount has stayed empty for a configurable idle grace period (default two
+minutes). See [docs/architecture.md](docs/architecture.md#listener-aware-upstream-lifecycle)
+for the planned design.
+
+Go now owns all HTTP(S) HLS playlist, segment, key and initialisation-segment
+requests; its rolling cache keeps ffmpeg alive during a brief origin outage.
+The first implementation intentionally rejects DRM, LL-HLS parts, implicit
+byte ranges and non-HLS HTTP inputs (which retain the old direct ffmpeg path).
+Standard library TLS still has a Go, rather than Chrome, ClientHello
+fingerprint; see [docs/upstream-fetch.md](docs/upstream-fetch.md) for the
+boundary and next steps.
 
 ## Design target
 
 ```
-upstream HLS ──► ffmpeg (demux / decode / Opus / Ogg) ──► Go Icecast source ──► Icecast ──► client
-                        ▲                              ▲                              ▲
-                        └──────────────────────────────┴──── Go control plane ──────┘
+upstream HLS ──► Go fetch/cache ──► local HLS ──► ffmpeg (demux / decode / Opus / Ogg)
+                      ▲                    │                              │
+                      └── browser-shaped ──┘                              ▼
+                      HTTP(S) session                          Go Icecast source ──► Icecast ──► client
 ```
 
-- Media plane: ffmpeg does audio processing; Go publishes its Ogg stdout to
+- Fetch plane: Go fetches HLS over one browser-shaped HTTP session, retains
+  complete segments in a rolling cache, and serves ffmpeg only from loopback.
+- Media plane: ffmpeg decodes and encodes; Go publishes its Ogg stdout to
   Icecast; Icecast does HTTP listener broadcast.
-- Control plane: Go validates configuration and supervises the pipeline.
+- Control plane: Go validates configuration and supervises the feed and
+  pipeline lifecycles. A planned listener-aware mode will also read the
+  Icecast mount's listener count and coordinate dormant/active upstream
+  sessions.
 - Wire format: `Opus → Ogg → HTTP/1.1 → TCP → IPv6`, 32 kbps stereo by default.
 
 See [docs/architecture.md](docs/architecture.md) for the reasoning and the
@@ -44,6 +59,7 @@ package build on pushes and pull requests.
 |---|---|
 | `cmd/audiorelay/` | CLI entry point, wiring only |
 | `internal/config/` | configuration types, parsing, validation and tests |
+| `internal/hlsfetch/` | upstream HLS requests, cache and local replay endpoint |
 | `internal/pipeline/` | media plane boundary + ffmpeg process backend |
 | `internal/relay/` | control plane: supervision, restart and backoff |
 | `nix/package.nix` | Go package build, ffmpeg wrapped onto `PATH` |
@@ -131,12 +147,17 @@ Git checkout.
 3. ~~NixOS service module (`nix/module.nix`), evaluated by `nix flake
    check`, and CI end-to-end checks.~~
 4. Per-architecture verification for `riscv64-linux` and `loongarch64-linux`.
-5. Upstream network decoupling: Go-side playlist and segment fetching with
+5. ~~Upstream network decoupling: Go-side playlist and segment fetching with
    retry and a rolling segment cache, replayed to ffmpeg from a local
-   endpoint, so a brief upstream outage no longer ends the pipeline.
-6. Listener continuity across pipeline restarts (client reconnect or silence
-   fill), plus health/metrics visibility.
-7. Optional: in-process media backend, native HTTP broadcast sink, multi-channel.
+   endpoint, so a brief upstream outage no longer ends the pipeline.~~
+6. Listener-aware on-demand upstream lifecycle: keep the Icecast mount alive
+   with a valid silent Ogg Opus source, use Icecast listener status to wake the
+   real HLS/ffmpeg pipeline, and stop upstream fetching after two minutes with
+   no listeners.
+7. Listener continuity across pipeline restarts, plus health and metrics
+   visibility.
+8. Optional: TLS fingerprint matching, replaceable egress, in-process media
+   backend, native HTTP broadcast sink and multi-channel output.
 
 ## License
 

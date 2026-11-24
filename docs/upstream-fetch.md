@@ -30,7 +30,11 @@ ffmpeg (demux → decode → libopus → Ogg)  ──►  Go Icecast source  ─
 
 The feed belongs to the relay, not to the pipeline: it outlives ffmpeg
 restarts, so a restart no longer discards fetched media or the origin
-connection.
+connection. In the planned listener-aware lifecycle, the relay will also stop
+this feed when the Icecast mount has been idle for the configured grace period;
+dormant mode must therefore make no origin requests. The Icecast mount itself
+will remain alive through a separate silent Ogg Opus source, so a new client
+can be observed and wake the feed without relying on a `404` retry.
 
 ## Package boundary
 
@@ -68,11 +72,13 @@ Supported in the first milestone:
 - master playlist → first variant, then the media playlist it points at
 - `EXT-X-TARGETDURATION`, `EXT-X-MEDIA-SEQUENCE`, `EXT-X-DISCONTINUITY`,
   `EXT-X-MAP` (fMP4 init segment), `EXT-X-KEY` (AES-128, passed through)
-- `EXT-X-BYTERANGE` on segment URIs (translated to `Range` requests)
+- explicit `EXT-X-BYTERANGE` (`length@offset`) on segment URIs, translated
+  to `Range` requests
 
 Explicitly rejected with `ErrPermanent` instead of failing later inside
 ffmpeg: DRM (`EXT-X-SESSION-KEY`, `SAMPLE-AES`), live-low-latency
-(`EXT-X-PART`), and playlists that require non-GET authentication. Adding
+(`EXT-X-PART`), implicit byte ranges (which require previous-URI state), and
+playlists that require non-GET authentication. Adding
 support later is a per-feature decision, not a redesign.
 
 ## Local replay contract
@@ -81,8 +87,9 @@ support later is a per-feature decision, not a redesign.
   so an unrelated local process cannot attach to the feed.
 - `GET /index.m3u8` returns a generated live media playlist.
 - `GET /seg/<seq>` serves a segment from the cache.
-- `GET /init/<id>` and `GET /key/<id>` serve cached initialisation segments
-  and decryption keys.
+- `GET /init/<id>.mp4` and `GET /key/<id>` serve cached initialisation
+  segments and decryption keys. The fMP4 suffix satisfies ffmpeg's HLS URL
+  safety filter; neither request ever reaches the origin.
 
 Two invariants make the fatal ffmpeg path unreachable:
 
@@ -118,8 +125,11 @@ that stops reading must still end the pipeline.
   origin usually publishes.
 - Entries are keyed by (playlist identity, media sequence number). Eviction
   never removes a segment the local playlist still advertises.
-- Memory is bounded: the window times the segment size, with a hard byte cap
-  that drops the oldest segment first and logs the eviction.
+- Memory is bounded: the default is 15 segments and 64 MiB. At startup only
+  the newest three origin segments are fetched, then the cache grows at the
+  live edge; this avoids a scraper-shaped initial burst. The hard byte cap
+  drops the oldest segment first, retaining one complete segment so the local
+  feed remains valid.
 - On ffmpeg (re)start the local playlist begins at the oldest cached segment,
   so a restart resumes from cache instead of re-downloading.
 
@@ -161,10 +171,10 @@ agree; a mismatch is a stronger signal than a missing header.
 
 ### TLS fingerprint
 
-The transport is built behind an injectable dialer so the fingerprint strategy
-can change without touching fetch logic:
+The fetcher accepts an injected HTTP client, so the transport and fingerprint
+strategy can change without touching playlist or cache logic:
 
-- Default (milestone 1–2): standard library, `ForceAttemptHTTP2` with ALPN
+- Current implementation: standard library, `ForceAttemptHTTP2` with ALPN
   `h2,http/1.1`. This removes the ffmpeg signature but keeps Go's ClientHello,
   which lacks GREASE and differs in extension order, so JA3/JA4 still separate
   it from Chrome.
@@ -183,7 +193,7 @@ Chrome".
 Header, TLS and timing shaping raise the cost of classification; they do not
 defeat transport-level blocking. SNI or domain blacklists, IP blocking and TLS
 interception require a different egress (tunnel, proxy, or another host), which
-is why the transport keeps an injectable dialer.
+can be supplied through that HTTP client boundary.
 
 ## Observability
 
@@ -217,13 +227,17 @@ decodable and its bitrate stays in the expected range.
 
 ## Milestones
 
-1. `internal/hlsfetch`: parser, prefetch, cache, local replay server, relay
-   wiring. Standard library only. Removes the fatal ffmpeg reload path.
-2. Browser identity, HTTP/2 connection reuse, timing jitter. Standard library
-   only.
-3. TLS fingerprint behind the same dialer interface, if measurement shows the
-   remaining signature matters.
-4. Replaceable egress (proxy/tunnel) for transport-level blocking.
+1. **Implemented:** `internal/hlsfetch`: parser, retrying fetcher, rolling
+   cache, local replay server and relay wiring. Standard library only. It
+   removes the fatal ffmpeg origin-reload path for supported HLS inputs.
+2. **Implemented:** fixed browser identity, cookie jar, HTTP/2 connection
+   reuse and target-duration jitter, all with the standard library.
+3. **Planned:** listener-aware upstream lifecycle. Stop this feed in dormant
+   mode after two minutes without listeners, while a persistent Icecast source
+   publishes silence and wakes the real feed when a listener appears.
+4. TLS fingerprint behind the same client boundary, if measurement shows the
+   remaining Go ClientHello signature matters.
+5. Replaceable egress (proxy/tunnel) for transport-level blocking.
 
 ## Open questions
 
@@ -231,5 +245,5 @@ decodable and its bitrate stays in the expected range.
    HLS for the Go fetch layer?
 2. Default cache window and byte cap for low-memory boards.
 3. Whether low-latency HLS (`EXT-X-PART`) is worth supporting for latency.
-4. Whether the local feed should also be used to hold the Icecast source open
-   across pipeline restarts (the listener-continuity milestone).
+4. Whether the dormant silence source should be a native Go Ogg Opus producer
+   or a separately supervised low-cost encoder.

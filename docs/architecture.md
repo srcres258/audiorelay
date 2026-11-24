@@ -24,15 +24,25 @@ Constraints that drive the design:
 ┌───────────────────────────────┴─────────────────────────────┐
 │ Icecast: mountpoint, fan-out, per-client buffering           │
 └───────────────────────────────▲─────────────────────────────┘
+                                │ listener status (planned)
+                         ┌──────┴──────┐
+                         │ relay state │
+                         └──────┬──────┘
                                 │ icecast:// source protocol
 ┌───────────────────────────────┴─────────────────────────────┐
 │ pipeline (media plane): ffmpeg + Go Icecast source client     │
 │ demux → decode audio → resample → libopus encode → Ogg → PUT  │
 └───────────────────────────────▲─────────────────────────────┘
-                                │ process supervision, exit codes
+                                │ loopback HLS
 ┌───────────────────────────────┴─────────────────────────────┐
-│ relay (control plane): config → pipeline → restart policy     │
+│ hlsfetch: Go HTTP(S) session → cache → local HLS replay       │
+└───────────────────────────────▲─────────────────────────────┘
+                                │ browser-shaped HTTP(S)
+┌───────────────────────────────┴─────────────────────────────┐
+│ upstream HLS origin                                           │
 └─────────────────────────────────────────────────────────────┘
+
+relay (control plane) owns the hlsfetch and pipeline lifecycles.
 ```
 
 Three independent failure domains: the upstream stream, the transcoder, the
@@ -47,6 +57,69 @@ slow clients must not stall the encoder, and the buffer must stay bounded so
 latency does not creep. Icecast already implements this. Go only implements the
 single upstream Icecast source client; it does not reimplement listener fan-out
 or buffering.
+
+### Listener-aware upstream lifecycle
+
+The current implementation starts the HLS fetcher and transcoding pipeline as
+soon as the relay starts. It does not yet inspect Icecast listener counts, so
+an upstream is fetched even when nobody is listening.
+
+The selected next design is **Option A: keep the Icecast mount alive while
+stopping the real upstream**. The mount must not disappear when the last
+listener leaves, because a missing mount creates a wake-up paradox: a new
+client gets `404`, and Icecast has no listener to report to the relay.
+
+The planned relay starts in the dormant state with the silent mount. Its
+state machine is:
+
+```text
+             listener count > 0
+ dormant ─────────────────────────► starting ──► active
+   ▲                                  │             │
+   │                                  │ failure     │ count becomes 0
+   │                                  ▼             ▼
+   └──────────── silent mount ◄──── grace timer ◄── idle grace
+```
+
+More precisely:
+
+- **Active:** a real HLS feed, ffmpeg decoder/Opus encoder and Icecast source
+  publisher are running.
+- **Idle grace:** the listener count is zero, but the real pipeline remains
+  alive for a configurable grace period. The default is two minutes; a new
+  listener cancels the timer without an upstream restart.
+- **Dormant:** after the grace period, the relay stops `hlsfetch` and ffmpeg,
+  so it makes no upstream playlist, segment, key or initialisation-segment
+  requests. A long-lived Icecast source session continues to publish valid
+  silent Ogg Opus pages to the same mount.
+- **Starting:** when Icecast reports a listener, the relay starts the real
+  feed and pipeline, then switches the persistent source from silence to the
+  real encoded audio. The mount remains available during startup instead of
+  returning `404`; the startup delay is therefore audible silence rather than
+  a connection failure.
+
+The idle source must emit a valid Ogg Opus stream with `OpusHead` and
+`OpusTags`, page boundaries and monotonically progressing timestamps. It must
+not repeatedly reconnect the Icecast source or create a second mount. The
+implementation therefore needs a persistent source/output boundary capable of
+switching between a low-cost silence producer and the ffmpeg producer; the
+current one-shot `Pipeline` contract is not sufficient by itself.
+
+Listener counts will be obtained from Icecast's status interface for the
+configured mount, using a bounded polling interval. The status client must
+handle temporary status failures conservatively: it must not stop a real
+upstream merely because one status request failed. The listener count reaching
+zero starts the grace timer; a positive count cancels it. The final stop and a
+concurrent wake-up must be serialized so that a listener cannot be lost during
+the transition.
+
+This mode should expose a configurable idle grace duration (default `2m`) and
+status polling interval. The status endpoint and any credentials needed to
+read it must be configured explicitly rather than inferred from the source
+password. The e2e test must verify all four important properties: the mount
+accepts a client while dormant, no upstream requests occur during dormancy, a
+new client wakes the real pipeline, and the upstream stops after the grace
+period once the count returns to zero.
 
 ### Wire format decision
 
@@ -67,8 +140,9 @@ or buffering.
 | Package | Responsibility | Must not know about |
 |---|---|---|
 | `internal/config` | `Config` struct, parsing, validation | ffmpeg flags, Icecast internals |
-| `internal/pipeline` | `Spec`, `Pipeline` interface, `Backend`, ffmpeg backend | listeners, HTTP, restart policy |
-| `internal/relay` | lifecycle, restart policy, logging | media formats, transport details |
+| `internal/hlsfetch` | upstream HLS requests, cache and local replay endpoint | ffmpeg flags, Icecast, restart policy |
+| `internal/pipeline` | `Spec`, `Pipeline` interface, `Backend`, ffmpeg backend | listeners, origin HTTP, restart policy |
+| `internal/relay` | feed/pipeline lifecycle, restart policy, logging | media formats, playlist details |
 | `cmd/audiorelay` | flag wiring, signal handling, exit codes | anything but composition |
 
 Interfaces are defined at the point of use and kept small so implementations
@@ -123,10 +197,12 @@ Two consequences shape the remaining gaps:
 - `seg_max_retry` only helps segment opens, where the ffmpeg default of 0
   skips the segment on the first error and leaves an audible gap.
 
-Removing this limitation requires fetching upstream media outside ffmpeg: a
-Go fetch layer with playlist parsing, prefetch, retry and a rolling segment
-cache, replayed to ffmpeg from a local HTTP endpoint. See
-[upstream-fetch.md](upstream-fetch.md) for the design.
+HTTP(S) HLS inputs now use the Go fetch layer described in
+[upstream-fetch.md](upstream-fetch.md): playlist parsing, browser-shaped
+requests, retry, a rolling cache and a local replay endpoint. ffmpeg sees
+only `127.0.0.1`, so a failed origin playlist reload freezes the local view
+instead of terminating the decoder. The direct ffmpeg path remains only for
+non-HLS inputs.
 
 #### Downstream watchdog
 
@@ -140,13 +216,30 @@ TCP keepalive with a 30 s period.
 
 ### relay contract
 
-`Run(ctx)` owns the restart loop: map `Config` → `pipeline.Spec`, start, wait,
-and retry transient failures with capped exponential backoff. The production
+`Run(ctx)` currently owns the feed and restart lifecycles: it starts one HLS
+feed before the first pipeline, maps its local replay URL to
+`pipeline.Spec.Input`, then starts, waits for and retries the pipeline. The
+feed stays alive across pipeline restarts, preserving its origin session and
+cached segments. Non-HLS inputs keep the direct `Config.Input` mapping. In the
+current always-on mode, the relay starts this lifecycle immediately rather
+than waiting for a listener.
+
+The planned listener-aware mode adds a higher-level lifecycle around this
+contract. The relay will keep a persistent Icecast source publisher alive,
+start the real feed and pipeline only in the active state, and call `Feed.Stop`
+when the dormant state is entered. The publisher will continue emitting
+silence while the feed and ffmpeg are stopped. Pipeline failures remain
+transient and restartable, while listener transitions and pipeline restarts
+must not tear down the mount seen by clients.
+
+In the current always-on mode, pipeline failures retry with capped
+exponential backoff. The production
 defaults are a 1-second initial delay, a 2-second maximum delay, a 10-second
-healthy-run reset period, and a 5-second stop timeout. Both the cap and the
-reset period are deliberately short: every restart tears down the Icecast
-source connection, so the mount disappears for the length of the backoff and
-new listeners receive 404 until the source is back. A local fault-injection
+healthy-run reset period, and a 5-second stop timeout. Both the cap and the reset period are deliberately short. In the current
+always-on mode, every restart tears down the Icecast source connection, so the
+mount disappears for the length of the backoff and new listeners receive 404
+until the source is back. The planned persistent-mount mode will remove this
+listener-visible gap. A local fault-injection
 run (live HLS origin, 8 s upstream outage, listener polled every 300 ms) left
 the mount unreachable for 14.7 s with a 30 s cap versus 8.8 s with a 2 s cap,
 so the cap and not the outage itself dominated the visible gap. A pipeline
@@ -224,8 +317,6 @@ compatibility testing, but is intentionally not required for the smoke test.
 - No adaptive bitrate ladders or per-listener transcoding.
 - No HLS output, no video passthrough.
 - No custom HTTP broadcast implementation.
-- No on-demand start/stop of the upstream fetch (nice, but needs session
-  tracking).
 
 ## Open questions
 
@@ -236,3 +327,7 @@ compatibility testing, but is intentionally not required for the smoke test.
 3. Background playback behaviour of candidate Android players with an
    unbounded Ogg Opus HTTP stream — needs measurement, not documentation
    reading.
+4. Whether the dormant silence source should be a native Go Ogg Opus producer
+   or a separately supervised low-cost encoder. The listener-aware lifecycle
+   itself is decided: use the persistent-mount design above, not a mount that
+   disappears and relies on client retries.
