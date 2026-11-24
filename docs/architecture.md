@@ -123,10 +123,10 @@ Two consequences shape the remaining gaps:
 - `seg_max_retry` only helps segment opens, where the ffmpeg default of 0
   skips the segment on the first error and leaves an audible gap.
 
-Removing this limitation requires fetching upstream media outside ffmpeg
-(planned: a Go fetch layer with playlist parsing, parallel segment prefetch,
-retry and a rolling segment cache, replayed to ffmpeg from a local HTTP
-endpoint).
+Removing this limitation requires fetching upstream media outside ffmpeg: a
+Go fetch layer with playlist parsing, prefetch, retry and a rolling segment
+cache, replayed to ffmpeg from a local HTTP endpoint. See
+[upstream-fetch.md](upstream-fetch.md) for the design.
 
 #### Downstream watchdog
 
