@@ -92,6 +92,53 @@ func TestRunMapsConfigAndStopsOnCancellation(t *testing.T) {
 	}
 }
 
+func TestRunKeepsHLSFeedAcrossPipelineRestarts(t *testing.T) {
+	t.Parallel()
+
+	feed := &fakeInputFeed{url: "http://127.0.0.1:12345/token/index.m3u8"}
+	first := &fakePipeline{waitErr: errPipelineFailed}
+	second := newBlockingPipeline()
+	backend := &fakeBackend{
+		pipelines: []pipeline.Pipeline{first, second},
+		newCalls:  make(chan struct{}, 16),
+	}
+	factory := func(string, *slog.Logger) (inputFeed, error) { return feed, nil }
+	relay, err := newWithPolicyAndLoggerAndFeedFactory(testConfig(), backend, testPolicy(), slog.Default(), factory)
+	if err != nil {
+		t.Fatalf("new relay: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- relay.Run(ctx) }()
+	select {
+	case <-second.started:
+	case <-time.After(time.Second):
+		t.Fatal("second pipeline did not start")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Errorf("Run() error = %v, want nil", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("relay did not stop")
+	}
+
+	if got := feed.startCount(); got != 1 {
+		t.Errorf("feed Start() calls = %d, want 1", got)
+	}
+	if got := feed.stopCount(); got != 1 {
+		t.Errorf("feed Stop() calls = %d, want 1", got)
+	}
+	for _, spec := range backend.specs() {
+		if spec.Input != feed.url {
+			t.Errorf("pipeline input = %q, want local feed %q", spec.Input, feed.url)
+		}
+	}
+}
+
 func TestRunRestartsAfterPipelineFailure(t *testing.T) {
 	t.Parallel()
 
@@ -275,6 +322,40 @@ func (b *fakeBackend) specs() []pipeline.Spec {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return append([]pipeline.Spec(nil), b.recorded...)
+}
+
+type fakeInputFeed struct {
+	url string
+
+	mu     sync.Mutex
+	starts int
+	stops  int
+}
+
+func (f *fakeInputFeed) Start(context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.starts++
+	return f.url, nil
+}
+
+func (f *fakeInputFeed) Stop(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stops++
+	return nil
+}
+
+func (f *fakeInputFeed) startCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.starts
+}
+
+func (f *fakeInputFeed) stopCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stops
 }
 
 type fakePipeline struct {

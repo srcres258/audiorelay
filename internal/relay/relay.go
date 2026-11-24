@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/srcres258/audiorelay/internal/config"
+	"github.com/srcres258/audiorelay/internal/hlsfetch"
 	"github.com/srcres258/audiorelay/internal/pipeline"
 )
 
@@ -56,12 +57,22 @@ func defaultRestartPolicy() restartPolicy {
 	}
 }
 
+// inputFeed is the narrow lifecycle owned by the relay. Its local URL stays
+// stable while the relay restarts ffmpeg pipelines.
+type inputFeed interface {
+	Start(context.Context) (string, error)
+	Stop(context.Context) error
+}
+
+type inputFeedFactory func(input string, logger *slog.Logger) (inputFeed, error)
+
 // Relay supervises one pipeline for one configured source/sink pair.
 type Relay struct {
-	cfg     config.Config
-	backend pipeline.Backend
-	policy  restartPolicy
-	logger  *slog.Logger
+	cfg         config.Config
+	backend     pipeline.Backend
+	feedFactory inputFeedFactory
+	policy      restartPolicy
+	logger      *slog.Logger
 }
 
 // New validates cfg and returns a Relay that will build its pipeline from
@@ -73,14 +84,20 @@ func New(cfg config.Config, backend pipeline.Backend) (*Relay, error) {
 // NewWithLogger constructs a Relay using logger for lifecycle and retry
 // messages. A nil logger uses slog.Default().
 func NewWithLogger(cfg config.Config, backend pipeline.Backend, logger *slog.Logger) (*Relay, error) {
-	return newWithPolicyAndLogger(cfg, backend, defaultRestartPolicy(), logger)
+	return newWithPolicyAndLoggerAndFeedFactory(cfg, backend, defaultRestartPolicy(), logger, newHLSFeed)
 }
 
+// newWithPolicy is the test constructor. It deliberately leaves HLS fetching
+// disabled so supervisor tests remain independent of a real HTTP origin.
 func newWithPolicy(cfg config.Config, backend pipeline.Backend, policy restartPolicy) (*Relay, error) {
-	return newWithPolicyAndLogger(cfg, backend, policy, slog.Default())
+	return newWithPolicyAndLoggerAndFeedFactory(cfg, backend, policy, slog.Default(), nil)
 }
 
 func newWithPolicyAndLogger(cfg config.Config, backend pipeline.Backend, policy restartPolicy, logger *slog.Logger) (*Relay, error) {
+	return newWithPolicyAndLoggerAndFeedFactory(cfg, backend, policy, logger, nil)
+}
+
+func newWithPolicyAndLoggerAndFeedFactory(cfg config.Config, backend pipeline.Backend, policy restartPolicy, logger *slog.Logger, feedFactory inputFeedFactory) (*Relay, error) {
 	if err := config.Validate(cfg); err != nil {
 		return nil, fmt.Errorf("validate relay configuration: %w", err)
 	}
@@ -104,10 +121,11 @@ func newWithPolicyAndLogger(cfg config.Config, backend pipeline.Backend, policy 
 	}
 
 	return &Relay{
-		cfg:     cfg,
-		backend: backend,
-		policy:  policy,
-		logger:  logger,
+		cfg:         cfg,
+		backend:     backend,
+		feedFactory: feedFactory,
+		policy:      policy,
+		logger:      logger,
 	}, nil
 }
 
@@ -124,12 +142,21 @@ func (r *Relay) Run(ctx context.Context) error {
 	}
 
 	spec := pipeline.Spec{
-		Input:      r.cfg.Input,
 		Output:     r.cfg.Output,
 		Bitrate:    r.cfg.Bitrate,
 		Channels:   r.cfg.Channels,
 		SampleRate: r.cfg.SampleRate,
 	}
+	input := r.cfg.Input
+	var feed inputFeed
+	feedDisabled := r.feedFactory == nil
+	defer func() {
+		if feed != nil {
+			if err := stopPipelineFeed(feed, r.policy.stopTimeout); err != nil {
+				r.logger.Error("upstream HLS feed stop failed", "error", err)
+			}
+		}
+	}()
 
 	backoff := r.policy.initialBackoff
 	r.logger.Info("relay started")
@@ -139,7 +166,25 @@ func (r *Relay) Run(ctx context.Context) error {
 			return nil
 		}
 
-		current, err := r.backend.New(spec)
+		var err error
+		if feed == nil && !feedDisabled {
+			feed, input, err = r.startFeed(ctx)
+			if errors.Is(err, hlsfetch.ErrNotHLS) {
+				feed = nil
+				input = r.cfg.Input
+				feedDisabled = true
+				err = nil
+			}
+			if err != nil {
+				r.logger.Error("upstream HLS feed start failed", "error", err)
+			}
+		}
+		spec.Input = input
+
+		var current pipeline.Pipeline
+		if err == nil {
+			current, err = r.backend.New(spec)
+		}
 		if err == nil && isNilPipeline(current) {
 			current = nil
 			err = fmt.Errorf("backend returned a nil pipeline")
@@ -196,6 +241,46 @@ func (r *Relay) Run(ctx context.Context) error {
 		}
 		backoff = nextBackoff(backoff, r.policy.maxBackoff)
 	}
+}
+
+func newHLSFeed(input string, logger *slog.Logger) (inputFeed, error) {
+	return hlsfetch.New(input, hlsfetch.Options{Logger: logger})
+}
+
+func (r *Relay) startFeed(ctx context.Context) (inputFeed, string, error) {
+	feed, err := r.feedFactory(r.cfg.Input, r.logger)
+	if err != nil {
+		return nil, "", fmt.Errorf("create upstream HLS feed: %w", err)
+	}
+	input, err := feed.Start(ctx)
+	if err != nil {
+		stopCtx, cancel := context.WithTimeout(context.Background(), r.policy.stopTimeout)
+		defer cancel()
+		if stopErr := feed.Stop(stopCtx); stopErr != nil {
+			err = errors.Join(err, fmt.Errorf("stop failed feed: %w", stopErr))
+		}
+		if errors.Is(err, hlsfetch.ErrPermanent) {
+			return nil, "", fmt.Errorf("%w: start upstream HLS feed: %w", pipeline.ErrPermanent, err)
+		}
+		return nil, "", fmt.Errorf("start upstream HLS feed: %w", err)
+	}
+	r.logger.Info("upstream HLS fetch started", "local_input", input, "cached_segments", feedStats(feed).CachedSegments)
+	return feed, input, nil
+}
+
+// feedStats avoids making observability a requirement of the tiny lifecycle
+// interface used by tests. The production hlsfetch.Feed exposes it.
+func feedStats(feed inputFeed) hlsfetch.Stats {
+	if concrete, ok := feed.(*hlsfetch.Feed); ok {
+		return concrete.Stats()
+	}
+	return hlsfetch.Stats{}
+}
+
+func stopPipelineFeed(feed inputFeed, timeout time.Duration) error {
+	stopCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return feed.Stop(stopCtx)
 }
 
 func waitForPipeline(ctx context.Context, current pipeline.Pipeline) error {
