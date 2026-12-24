@@ -25,7 +25,7 @@ const (
 // newIcecastPublisher creates an HTTP PUT source client for Icecast 2.4 and
 // later. The password is used only for the in-memory Basic Authorization
 // header; it is deliberately absent from the ffmpeg command line.
-func newIcecastPublisher(output string) (publisher, error) {
+func newIcecastPublisher(output string) (Publisher, error) {
 	parsed, err := url.Parse(output)
 	if err != nil {
 		return nil, fmt.Errorf("%w: parse Icecast output URL: %w", ErrPermanent, err)

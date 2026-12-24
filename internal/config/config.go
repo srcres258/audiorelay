@@ -14,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/srcres258/audiorelay/internal/logging"
 )
@@ -21,10 +22,12 @@ import (
 // Defaults for values that are derived from the Opus setup chosen for the
 // first demo (see docs/architecture.md).
 const (
-	DefaultBitrate    = "32k"
-	DefaultChannels   = 2
-	DefaultSampleRate = 48000
-	DefaultLogLevel   = logging.DefaultLevel
+	DefaultBitrate              = "32k"
+	DefaultChannels             = 2
+	DefaultSampleRate           = 48000
+	DefaultLogLevel             = logging.DefaultLevel
+	DefaultIdleStopDelay        = 2 * time.Minute
+	DefaultListenerPollInterval = 5 * time.Second
 
 	minBitrateKbps = 6
 	maxBitrateKbps = 510
@@ -59,6 +62,17 @@ type Config struct {
 	// SourcePasswordFile is an optional file whose contents are used as the
 	// password in Output. It keeps the secret out of the process command line.
 	SourcePasswordFile string
+
+	// IcecastStatusURL optionally overrides the status-json endpoint used to
+	// count listeners. An empty value is derived from Output.
+	IcecastStatusURL string
+
+	// IdleStopDelay is how long a mount may have zero listeners before the
+	// real upstream and transcoder are stopped.
+	IdleStopDelay time.Duration
+
+	// ListenerPollInterval controls how often Icecast listener status is read.
+	ListenerPollInterval time.Duration
 }
 
 // Parse builds a Config from command-line arguments (without the program
@@ -76,6 +90,9 @@ func Parse(args []string) (Config, error) {
 	flags.IntVar(&c.SampleRate, "sample-rate", DefaultSampleRate, "output sample rate in Hz")
 	flags.StringVar(&c.LogLevel, "log-level", DefaultLogLevel, "log level: debug, info, warn, or error")
 	flags.StringVar(&c.SourcePasswordFile, "source-password-file", "", "file containing the output source password")
+	flags.StringVar(&c.IcecastStatusURL, "icecast-status-url", "", "Icecast status JSON URL (default: derive from output)")
+	flags.DurationVar(&c.IdleStopDelay, "idle-stop-delay", DefaultIdleStopDelay, "stop upstream after this long with no listeners")
+	flags.DurationVar(&c.ListenerPollInterval, "listener-poll-interval", DefaultListenerPollInterval, "Icecast listener status polling interval")
 
 	if err := flags.Parse(args); err != nil {
 		return Config{}, fmt.Errorf("parse flags: %w", err)
@@ -104,6 +121,10 @@ func Usage(w io.Writer) {
 	fmt.Fprintf(w, "  -log-level LEVEL    log level: debug, info, warn, or error (default %q)\n", DefaultLogLevel)
 	fmt.Fprintln(w, "  -source-password-file PATH")
 	fmt.Fprintln(w, "                      file containing the output source password")
+	fmt.Fprintln(w, "  -icecast-status-url URL")
+	fmt.Fprintln(w, "                      Icecast status JSON URL (default: derive from output)")
+	fmt.Fprintf(w, "  -idle-stop-delay DURATION\n                      stop upstream after no listeners (default %s)\n", DefaultIdleStopDelay)
+	fmt.Fprintf(w, "  -listener-poll-interval DURATION\n                      Icecast status polling interval (default %s)\n", DefaultListenerPollInterval)
 	fmt.Fprintln(w, "  -h, -help           show this help")
 }
 
@@ -126,6 +147,21 @@ func Validate(c Config) error {
 	}
 	if _, err := logging.ParseLevel(c.LogLevel); err != nil {
 		return fmt.Errorf("log-level: %w: %v", ErrInvalid, err)
+	}
+	if c.IcecastStatusURL != "" {
+		if err := validateURL("icecast-status-url", c.IcecastStatusURL); err != nil {
+			return err
+		}
+		parsed, err := url.Parse(c.IcecastStatusURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+			return fmt.Errorf("icecast-status-url: %w: must use http or https", ErrInvalid)
+		}
+	}
+	if c.IdleStopDelay < 0 {
+		return fmt.Errorf("idle-stop-delay: %w: must not be negative", ErrInvalid)
+	}
+	if c.ListenerPollInterval < 0 {
+		return fmt.Errorf("listener-poll-interval: %w: must not be negative", ErrInvalid)
 	}
 
 	return nil

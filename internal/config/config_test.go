@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseDefaults(t *testing.T) {
@@ -20,12 +21,14 @@ func TestParseDefaults(t *testing.T) {
 	}
 
 	want := Config{
-		Input:      "https://upstream.example/live.m3u8",
-		Output:     "icecast://source:password@[fd12:3456::1]:8000/tv.opus",
-		Bitrate:    DefaultBitrate,
-		Channels:   DefaultChannels,
-		SampleRate: DefaultSampleRate,
-		LogLevel:   DefaultLogLevel,
+		Input:                "https://upstream.example/live.m3u8",
+		Output:               "icecast://source:password@[fd12:3456::1]:8000/tv.opus",
+		Bitrate:              DefaultBitrate,
+		Channels:             DefaultChannels,
+		SampleRate:           DefaultSampleRate,
+		LogLevel:             DefaultLogLevel,
+		IdleStopDelay:        DefaultIdleStopDelay,
+		ListenerPollInterval: DefaultListenerPollInterval,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("Parse() = %#v, want %#v", got, want)
@@ -43,19 +46,25 @@ func TestParseOverrides(t *testing.T) {
 		"-sample-rate=24000",
 		"-log-level=debug",
 		"-source-password-file=/run/secrets/source-password",
+		"-icecast-status-url=http://localhost:8000/status-json.xsl",
+		"-idle-stop-delay=90s",
+		"-listener-poll-interval=2s",
 	})
 	if err != nil {
 		t.Fatalf("Parse() error = %v", err)
 	}
 
 	want := Config{
-		Input:              "https://upstream.example/live.m3u8",
-		Output:             "icecast://source:password@localhost:8000/tv.opus",
-		Bitrate:            "48k",
-		Channels:           1,
-		SampleRate:         24000,
-		LogLevel:           "debug",
-		SourcePasswordFile: "/run/secrets/source-password",
+		Input:                "https://upstream.example/live.m3u8",
+		Output:               "icecast://source:password@localhost:8000/tv.opus",
+		Bitrate:              "48k",
+		Channels:             1,
+		SampleRate:           24000,
+		LogLevel:             "debug",
+		SourcePasswordFile:   "/run/secrets/source-password",
+		IcecastStatusURL:     "http://localhost:8000/status-json.xsl",
+		IdleStopDelay:        90 * time.Second,
+		ListenerPollInterval: 2 * time.Second,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("Parse() = %#v, want %#v", got, want)

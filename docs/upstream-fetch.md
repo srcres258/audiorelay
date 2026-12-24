@@ -30,11 +30,11 @@ ffmpeg (demux → decode → libopus → Ogg)  ──►  Go Icecast source  ─
 
 The feed belongs to the relay, not to the pipeline: it outlives ffmpeg
 restarts, so a restart no longer discards fetched media or the origin
-connection. In the planned listener-aware lifecycle, the relay will also stop
-this feed when the Icecast mount has been idle for the configured grace period;
-dormant mode must therefore make no origin requests. The Icecast mount itself
-will remain alive through a separate silent Ogg Opus source, so a new client
-can be observed and wake the feed without relying on a `404` retry.
+connection. In the listener-aware lifecycle, the relay stops this feed when the Icecast
+mount has been idle for the configured grace period; dormant mode therefore
+makes no origin requests. The Icecast mount remains alive through a separate
+silent Ogg Opus source, so a new client can be observed and wake the feed
+without relying on a `404` retry.
 
 ## Package boundary
 
@@ -232,9 +232,10 @@ decodable and its bitrate stays in the expected range.
    removes the fatal ffmpeg origin-reload path for supported HLS inputs.
 2. **Implemented:** fixed browser identity, cookie jar, HTTP/2 connection
    reuse and target-duration jitter, all with the standard library.
-3. **Planned:** listener-aware upstream lifecycle. Stop this feed in dormant
-   mode after two minutes without listeners, while a persistent Icecast source
-   publishes silence and wakes the real feed when a listener appears.
+3. **Implemented:** listener-aware upstream lifecycle. Stop this feed in
+   dormant mode after two minutes without listeners, while a persistent
+   Icecast source publishes silence and wakes the real feed when a listener
+   appears.
 4. TLS fingerprint behind the same client boundary, if measurement shows the
    remaining Go ClientHello signature matters.
 5. Replaceable egress (proxy/tunnel) for transport-level blocking.
@@ -245,5 +246,6 @@ decodable and its bitrate stays in the expected range.
    HLS for the Go fetch layer?
 2. Default cache window and byte cap for low-memory boards.
 3. Whether low-latency HLS (`EXT-X-PART`) is worth supporting for latency.
-4. Whether the dormant silence source should be a native Go Ogg Opus producer
-   or a separately supervised low-cost encoder.
+4. Whether the dormant silence encoder should eventually be replaced by a
+   native Go Ogg Opus producer; the current implementation uses a separately
+   supervised low-cost ffmpeg encoder.

@@ -37,15 +37,16 @@ SOURCE_PID=
 HTTP_PID=
 ICECAST_PID=
 RELAY_PID=
+WARMUP_PID=
 
 cleanup() {
     set +e
-    for pid in "$RELAY_PID" "$ICECAST_PID" "$HTTP_PID" "$SOURCE_PID"; do
+    for pid in "$WARMUP_PID" "$RELAY_PID" "$ICECAST_PID" "$HTTP_PID" "$SOURCE_PID"; do
         if [[ -n "$pid" ]]; then
             kill "$pid" 2>/dev/null || true
         fi
     done
-    for pid in "$RELAY_PID" "$ICECAST_PID" "$HTTP_PID" "$SOURCE_PID"; do
+    for pid in "$WARMUP_PID" "$RELAY_PID" "$ICECAST_PID" "$HTTP_PID" "$SOURCE_PID"; do
         if [[ -n "$pid" ]]; then
             wait "$pid" 2>/dev/null || true
         fi
@@ -107,6 +108,19 @@ wait_for_url() {
     return 1
 }
 
+wait_for_log() {
+    local path=$1
+    local text=$2
+    local attempts=100
+    while (( attempts-- > 0 )); do
+        if [[ -f "$path" ]] && grep -Fq "$text" "$path"; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
 export NO_PROXY="127.0.0.1,localhost,::1,[::1]${NO_PROXY:+,$NO_PROXY}"
 export no_proxy="$NO_PROXY"
 
@@ -148,9 +162,11 @@ wait_for_file "$SOURCE_DIR/index.m3u8" || fail "local HLS playlist was not gener
 # Icecast's connection burst. The example keeps the burst for normal playback,
 # while this test measures the steady-state audio bitrate.
 ICECAST_CONFIG="$RUNTIME_DIR/icecast.xml"
+ICECAST_PREFIX=$(dirname "$(dirname "$(readlink -f "$(command -v icecast)")")")
 sed \
     -e "s|<port>8000</port>|<port>$ICECAST_PORT</port>|" \
     -e "s|<logdir>./var/log/icecast</logdir>|<logdir>$ICECAST_LOG_DIR</logdir>|" \
+    -e "s|/usr/local/icecast|$ICECAST_PREFIX/share/icecast|g" \
     -e 's|<burst-size>65535</burst-size>|<burst-size>0</burst-size>|' \
     "$ROOT_DIR/examples/icecast.xml" >"$ICECAST_CONFIG"
 
@@ -197,11 +213,32 @@ for children_file in /proc/"$RELAY_PID"/task/*/children; do
     done
 done
 [[ -n "$FFMPEG_PID" ]] || fail "could not find the relay's ffmpeg process"
-
 command_line=$(tr '\0' ' ' <"/proc/$FFMPEG_PID/cmdline")
 if [[ "$command_line" == *"change-me-source"* || "$command_line" == *"icecast://"* ]]; then
     fail "ffmpeg command line exposes Icecast credentials: $command_line"
 fi
+
+# Keep one listener connected while the relay observes the mount and starts
+# the real upstream. This avoids measuring the initial silent producer as the
+# steady-state capture.
+WARMUP_CAPTURE="$RUNTIME_DIR/warmup.ogg"
+curl --noproxy '*' -sS --max-time 30 "$MOUNT_URL" -o "$WARMUP_CAPTURE" 2>/dev/null &
+WARMUP_PID=$!
+wait_for_log "$RUNTIME_DIR/relay.log" "active upstream started" \
+    || fail "listener did not wake the active upstream"
+
+FFMPEG_PID=
+for children_file in /proc/"$RELAY_PID"/task/*/children; do
+    [[ -r "$children_file" ]] || continue
+    for child in $(<"$children_file"); do
+        [[ -r "/proc/$child/comm" ]] || continue
+        if [[ $(<"/proc/$child/comm") == ffmpeg ]]; then
+            FFMPEG_PID=$child
+            break 2
+        fi
+    done
+done
+[[ -n "$FFMPEG_PID" ]] || fail "could not find the active ffmpeg process"
 
 # Stop the origin briefly while its HLS generator continues. The Go cache must
 # keep serving the local playlist, so ffmpeg neither exits nor reconnects to
@@ -212,9 +249,11 @@ kill -0 "$FFMPEG_PID" 2>/dev/null || fail "ffmpeg exited during upstream outage"
 kill -CONT "$HTTP_PID"
 sleep 4
 kill -0 "$FFMPEG_PID" 2>/dev/null || fail "ffmpeg exited after upstream recovery"
-if grep -q 'Lavf/' "$RUNTIME_DIR/http.log"; then
+if [[ -f "$RUNTIME_DIR/http.log" ]] && grep -q 'Lavf/' "$RUNTIME_DIR/http.log"; then
     fail "origin observed an ffmpeg Lavf user agent; Go did not own all HLS requests"
 fi
+kill "$WARMUP_PID" 2>/dev/null || true
+wait "$WARMUP_PID" 2>/dev/null || true
 
 CAPTURE="$RUNTIME_DIR/capture.ogg"
 CAPTURE_SECONDS=${AUDIORELAY_CAPTURE_SECONDS:-10}

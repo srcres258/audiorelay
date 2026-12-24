@@ -129,14 +129,28 @@ func newWithPolicyAndLoggerAndFeedFactory(cfg config.Config, backend pipeline.Ba
 	}, nil
 }
 
-// Run starts the pipeline and keeps it alive until ctx is cancelled.
+// Run starts the relay and keeps it alive until ctx is cancelled. Production
+// ffmpeg backends use the listener-aware persistent-mount mode; test or custom
+// backends that do not provide that extension retain the original always-on
+// supervisor.
+func (r *Relay) Run(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("relay context must not be nil")
+	}
+	if backend, ok := r.backend.(onDemandBackend); ok {
+		return r.runOnDemand(ctx, backend)
+	}
+	return r.runAlwaysOn(ctx)
+}
+
+// runAlwaysOn starts the pipeline and keeps it alive until ctx is cancelled.
 //
 // A backend construction, start, or wait failure is treated as transient unless
 // it wraps pipeline.ErrPermanent. Transient failures retry with capped
 // exponential backoff. A pipeline that ran long enough resets that backoff so
 // an isolated later failure recovers promptly. Cancelling ctx stops the current
 // pipeline and returns nil.
-func (r *Relay) Run(ctx context.Context) error {
+func (r *Relay) runAlwaysOn(ctx context.Context) error {
 	if ctx == nil {
 		return fmt.Errorf("relay context must not be nil")
 	}

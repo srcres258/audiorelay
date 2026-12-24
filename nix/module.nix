@@ -23,6 +23,13 @@ let
     "-log-level"
     cfg.logLevel
     "-source-password-file"
+    "-idle-stop-delay"
+    cfg.idleStopDelay
+    "-listener-poll-interval"
+    cfg.listenerPollInterval
+  ] ++ lib.optionals (cfg.icecastStatusURL != null) [
+    "-icecast-status-url"
+    cfg.icecastStatusURL
   ];
 in
 {
@@ -98,6 +105,25 @@ in
       ];
       default = "info";
       description = "Structured log verbosity.";
+    };
+
+    idleStopDelay = lib.mkOption {
+      type = lib.types.str;
+      default = "2m";
+      description = "Stop fetching the upstream after this long with no listeners.";
+    };
+
+    listenerPollInterval = lib.mkOption {
+      type = lib.types.str;
+      default = "5s";
+      description = "Interval for polling Icecast listener status.";
+    };
+
+    icecastStatusURL = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "http://[::1]:8000/status-json.xsl";
+      description = "Optional Icecast status JSON URL; otherwise derive it from output.";
     };
   };
 

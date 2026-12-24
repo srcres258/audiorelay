@@ -99,6 +99,10 @@ type Pipeline interface {
 	Stop(ctx context.Context) error
 }
 
+// Publisher sends one producer's Ogg byte stream to a downstream source.
+// producerDone is closed after the producer closes its stream.
+type Publisher func(ctx context.Context, stream io.ReadCloser, producerDone <-chan struct{}) error
+
 // Backend constructs Pipelines for a given Spec. It exists so that the
 // pipeline implementation can be selected (or replaced in tests) without the
 // relay package importing a concrete backend.
@@ -120,6 +124,31 @@ func (b FFmpegBackend) New(spec Spec) (Pipeline, error) {
 	return newFFmpegWithExecutableAndLogger(spec, ffmpegExecutable, b.Logger)
 }
 
+// NewWithPublisher constructs an ffmpeg pipeline whose Ogg output is sent to
+// the supplied publisher instead of opening its own Icecast request. This is
+// used by the listener-aware relay with a persistent Icecast source.
+func (b FFmpegBackend) NewWithPublisher(spec Spec, publish Publisher) (Pipeline, error) {
+	if publish == nil {
+		return nil, fmt.Errorf("pipeline publisher must not be nil")
+	}
+	if err := validateSpec(spec); err != nil {
+		return nil, err
+	}
+	return newFFmpegWithPublisher(ffmpegExecutable, buildFFmpegArgs(spec), b.Logger, publish), nil
+}
+
+// NewSilenceWithPublisher constructs a low-cost silent Opus producer for a
+// persistent Icecast mount. It uses the same output format as the real feed.
+func (b FFmpegBackend) NewSilenceWithPublisher(spec Spec, publish Publisher) (Pipeline, error) {
+	if publish == nil {
+		return nil, fmt.Errorf("pipeline publisher must not be nil")
+	}
+	if err := validateAudioSpec(spec); err != nil {
+		return nil, err
+	}
+	return newFFmpegWithPublisher(ffmpegExecutable, buildSilenceArgs(spec), b.Logger, publish), nil
+}
+
 // NewFFmpeg returns a pipeline backed by the ffmpeg executable found on PATH.
 // It validates the media settings but does not start a process until Start is
 // called.
@@ -131,7 +160,7 @@ type ffmpegPipeline struct {
 	executable string
 	args       []string
 	logger     *slog.Logger
-	publish    publisher
+	publish    Publisher
 
 	// publishStallTimeout is the watchdog threshold in use for this
 	// pipeline; zero disables the watchdog. Tests use a short value.
@@ -160,7 +189,6 @@ type pipelineRun struct {
 
 // publisher sends ffmpeg's Ogg byte stream to the configured downstream sink.
 // producerDone is closed when ffmpeg closes the stream.
-type publisher func(ctx context.Context, stream io.ReadCloser, producerDone <-chan struct{}) error
 
 func newFFmpegWithExecutable(spec Spec, executable string) (Pipeline, error) {
 	return newFFmpegWithExecutableAndLogger(spec, executable, slog.Default())
@@ -184,7 +212,7 @@ func newFFmpegWithExecutableAndLogger(spec Spec, executable string, logger *slog
 	return newFFmpegWithPublisher(executable, buildFFmpegArgs(spec), logger, publish), nil
 }
 
-func newFFmpegWithPublisher(executable string, args []string, logger *slog.Logger, publish publisher) *ffmpegPipeline {
+func newFFmpegWithPublisher(executable string, args []string, logger *slog.Logger, publish Publisher) *ffmpegPipeline {
 	return &ffmpegPipeline{
 		executable:          executable,
 		args:                args,
@@ -391,6 +419,39 @@ func validateSpec(spec Spec) error {
 		return fmt.Errorf("%w: invalid ffmpeg spec: %w", ErrPermanent, err)
 	}
 	return nil
+}
+
+func validateAudioSpec(spec Spec) error {
+	if err := config.Validate(config.Config{
+		Input:      "http://silence.invalid/",
+		Output:     spec.Output,
+		Bitrate:    spec.Bitrate,
+		Channels:   spec.Channels,
+		SampleRate: spec.SampleRate,
+		LogLevel:   config.DefaultLogLevel,
+	}); err != nil {
+		return fmt.Errorf("%w: invalid ffmpeg audio spec: %w", ErrPermanent, err)
+	}
+	return nil
+}
+
+func buildSilenceArgs(spec Spec) []string {
+	return []string{
+		"-hide_banner",
+		"-nostdin",
+		"-loglevel", "warning",
+		"-f", "lavfi",
+		"-i", "anullsrc=r=48000:cl=stereo",
+		"-vn",
+		"-c:a", "libopus",
+		"-application", "audio",
+		"-b:a", spec.Bitrate,
+		"-vbr", "on",
+		"-ac", strconv.Itoa(spec.Channels),
+		"-ar", strconv.Itoa(spec.SampleRate),
+		"-f", "ogg",
+		"pipe:1",
+	}
 }
 
 func buildFFmpegArgs(spec Spec) []string {

@@ -5,10 +5,9 @@
   - Plain HTTP, TCP port 8000, IPv6 listening socket.
   - Passwords are placeholders. Never reuse these values outside a local
     test environment.
-  - webroot/adminroot are intentionally omitted. The nixpkgs build defaults
-    them to a non-existent /usr/local/icecast path, so GET / returns 404.
-    That is cosmetic: the audio mountpoint below still works. Point them at
-    ${pkgs.icecast}/share/icecast/{web,admin} if you want the status page.
+  - webroot/adminroot use the conventional /usr/local/icecast location.
+    Packaged deployments should point them at the Icecast web and admin
+    directories so /status-json.xsl is available to listener-aware relays.
   - Icecast warns when <hostname> is localhost and when this file is
     world-readable. Both are expected for a development config.
 -->
@@ -51,6 +50,11 @@
   </listen-socket>
 
   <paths>
+    <!-- Override these paths in packaged deployments when Icecast is not
+         installed under /usr/local/icecast. They are required by the
+         listener-aware relay's default /status-json.xsl monitor. -->
+    <webroot>/usr/local/icecast/web</webroot>
+    <adminroot>/usr/local/icecast/admin</adminroot>
     <logdir>./var/log/icecast</logdir>
     <alias source="/" destination="/status.xsl" />
   </paths>

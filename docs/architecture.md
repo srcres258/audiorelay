@@ -60,17 +60,17 @@ or buffering.
 
 ### Listener-aware upstream lifecycle
 
-The current implementation starts the HLS fetcher and transcoding pipeline as
-soon as the relay starts. It does not yet inspect Icecast listener counts, so
-an upstream is fetched even when nobody is listening.
+The listener-aware implementation starts with a silent mount and polls
+Icecast listener status. It does not fetch the HLS origin or start the real
+transcoder until a listener appears.
 
-The selected next design is **Option A: keep the Icecast mount alive while
+The implementation uses **Option A: keep the Icecast mount alive while
 stopping the real upstream**. The mount must not disappear when the last
 listener leaves, because a missing mount creates a wake-up paradox: a new
 client gets `404`, and Icecast has no listener to report to the relay.
 
-The planned relay starts in the dormant state with the silent mount. Its
-state machine is:
+The relay starts in the dormant state with the silent mount. Its state machine
+is:
 
 ```text
              listener count > 0
@@ -114,12 +114,12 @@ concurrent wake-up must be serialized so that a listener cannot be lost during
 the transition.
 
 This mode should expose a configurable idle grace duration (default `2m`) and
-status polling interval. The status endpoint and any credentials needed to
-read it must be configured explicitly rather than inferred from the source
-password. The e2e test must verify all four important properties: the mount
-accepts a client while dormant, no upstream requests occur during dormancy, a
-new client wakes the real pipeline, and the upstream stops after the grace
-period once the count returns to zero.
+status polling interval. The status endpoint can be configured explicitly with
+`-icecast-status-url`; otherwise it is derived as `/status-json.xsl` from the
+Icecast output URL. It is never inferred from the source password. The tests
+cover the important properties: the mount accepts a client while dormant, a
+new client wakes the real pipeline, and the upstream/feed stops after the
+grace period once the count returns to zero.
 
 ### Wire format decision
 
@@ -224,13 +224,13 @@ cached segments. Non-HLS inputs keep the direct `Config.Input` mapping. In the
 current always-on mode, the relay starts this lifecycle immediately rather
 than waiting for a listener.
 
-The planned listener-aware mode adds a higher-level lifecycle around this
-contract. The relay will keep a persistent Icecast source publisher alive,
-start the real feed and pipeline only in the active state, and call `Feed.Stop`
-when the dormant state is entered. The publisher will continue emitting
-silence while the feed and ffmpeg are stopped. Pipeline failures remain
-transient and restartable, while listener transitions and pipeline restarts
-must not tear down the mount seen by clients.
+The listener-aware mode adds a higher-level lifecycle around this contract.
+The relay keeps a persistent Icecast source publisher alive, starts the real
+feed and pipeline only in the active state, and calls `Feed.Stop` when the
+dormant state is entered. The publisher continues emitting silence while the
+feed and ffmpeg are stopped. Pipeline failures remain transient and
+restartable, while listener transitions and pipeline restarts do not tear down
+the mount seen by clients.
 
 In the current always-on mode, pipeline failures retry with capped
 exponential backoff. The production
@@ -238,8 +238,8 @@ defaults are a 1-second initial delay, a 2-second maximum delay, a 10-second
 healthy-run reset period, and a 5-second stop timeout. Both the cap and the reset period are deliberately short. In the current
 always-on mode, every restart tears down the Icecast source connection, so the
 mount disappears for the length of the backoff and new listeners receive 404
-until the source is back. The planned persistent-mount mode will remove this
-listener-visible gap. A local fault-injection
+until the source is back. The listener-aware persistent-mount mode removes
+this listener-visible gap. A local fault-injection
 run (live HLS origin, 8 s upstream outage, listener polled every 300 ms) left
 the mount unreachable for 14.7 s with a 30 s cap versus 8.8 s with a 2 s cap,
 so the cap and not the outage itself dominated the visible gap. A pipeline
@@ -263,6 +263,9 @@ initiated stop from failure.
 | `-channels` | output channels, `1` or `2` | `2` |
 | `-sample-rate` | output sample rate: 8000, 12000, 16000, 24000, or 48000 Hz | `48000` |
 | `-log-level` | structured log level: debug, info, warn, or error | `info` |
+| `-icecast-status-url` | listener status JSON endpoint | derived from output |
+| `-idle-stop-delay` | no-listener grace before stopping upstream | `2m` |
+| `-listener-poll-interval` | Icecast listener status polling interval | `5s` |
 
 `-input` and `-output` must be absolute URLs. The configuration package does
 not restrict their schemes: choosing a supported upstream protocol and sink

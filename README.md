@@ -14,12 +14,12 @@ Structured logs are emitted to stderr and can be filtered with `-log-level`.
 Known gaps: listeners are disconnected whenever the pipeline restarts and
 players such as VLC for Android do not reconnect automatically. The relay
 currently starts the upstream fetch and transcoder regardless of listener
-count. The next lifecycle milestone is listener-aware on-demand upstream:
-keep the Icecast mount alive with a valid silent Ogg Opus source, start the
-real upstream only when a listener appears, and stop upstream fetching after
-the mount has stayed empty for a configurable idle grace period (default two
-minutes). See [docs/architecture.md](docs/architecture.md#listener-aware-upstream-lifecycle)
-for the planned design.
+count. The listener-aware on-demand lifecycle is now implemented: the Icecast mount
+stays alive with a valid silent Ogg Opus source, the real upstream starts when
+a listener appears, and upstream fetching stops after a configurable idle grace
+period (default two minutes). See
+[docs/architecture.md](docs/architecture.md#listener-aware-upstream-lifecycle)
+for the state machine and operational requirements.
 
 Go now owns all HTTP(S) HLS playlist, segment, key and initialisation-segment
 requests; its rolling cache keeps ffmpeg alive during a brief origin outage.
@@ -43,9 +43,8 @@ upstream HLS ──► Go fetch/cache ──► local HLS ──► ffmpeg (demu
 - Media plane: ffmpeg decodes and encodes; Go publishes its Ogg stdout to
   Icecast; Icecast does HTTP listener broadcast.
 - Control plane: Go validates configuration and supervises the feed and
-  pipeline lifecycles. A planned listener-aware mode will also read the
-  Icecast mount's listener count and coordinate dormant/active upstream
-  sessions.
+  pipeline lifecycles. The listener-aware mode also reads the Icecast mount's
+  listener count and coordinates dormant/active upstream sessions.
 - Wire format: `Opus → Ogg → HTTP/1.1 → TCP → IPv6`, 32 kbps stereo by default.
 
 See [docs/architecture.md](docs/architecture.md) for the reasoning and the
@@ -150,10 +149,10 @@ Git checkout.
 5. ~~Upstream network decoupling: Go-side playlist and segment fetching with
    retry and a rolling segment cache, replayed to ffmpeg from a local
    endpoint, so a brief upstream outage no longer ends the pipeline.~~
-6. Listener-aware on-demand upstream lifecycle: keep the Icecast mount alive
+6. ~~Listener-aware on-demand upstream lifecycle: keep the Icecast mount alive
    with a valid silent Ogg Opus source, use Icecast listener status to wake the
    real HLS/ffmpeg pipeline, and stop upstream fetching after two minutes with
-   no listeners.
+   no listeners.~~
 7. Listener continuity across pipeline restarts, plus health and metrics
    visibility.
 8. Optional: TLS fingerprint matching, replaceable egress, in-process media
