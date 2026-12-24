@@ -201,8 +201,9 @@ HTTP(S) HLS inputs now use the Go fetch layer described in
 [upstream-fetch.md](upstream-fetch.md): playlist parsing, browser-shaped
 requests, retry, a rolling cache and a local replay endpoint. ffmpeg sees
 only `127.0.0.1`, so a failed origin playlist reload freezes the local view
-instead of terminating the decoder. The direct ffmpeg path remains only for
-non-HLS inputs.
+instead of terminating the decoder. HTTP(S) inputs that are not HLS are
+rejected rather than passed directly to ffmpeg; the direct path remains only
+for non-HTTP protocols.
 
 #### Downstream watchdog
 
@@ -220,9 +221,10 @@ TCP keepalive with a 30 s period.
 feed before the first pipeline, maps its local replay URL to
 `pipeline.Spec.Input`, then starts, waits for and retries the pipeline. The
 feed stays alive across pipeline restarts, preserving its origin session and
-cached segments. Non-HLS inputs keep the direct `Config.Input` mapping. In the
-current always-on mode, the relay starts this lifecycle immediately rather
-than waiting for a listener.
+cached segments. A non-HLS HTTP(S) input is rejected as a permanent
+configuration error instead of being mapped directly to ffmpeg; non-HTTP
+inputs keep the direct `Config.Input` mapping. In the current always-on mode,
+the relay starts this lifecycle immediately rather than waiting for a listener.
 
 The listener-aware mode adds a higher-level lifecycle around this contract.
 The relay keeps a persistent Icecast source publisher alive, starts the real
@@ -230,7 +232,10 @@ feed and pipeline only in the active state, and calls `Feed.Stop` when the
 dormant state is entered. The publisher continues emitting silence while the
 feed and ffmpeg are stopped. Pipeline failures remain transient and
 restartable, while listener transitions and pipeline restarts do not tear down
-the mount seen by clients.
+the mount seen by clients. Permanent failures (for example a non-HLS HTTP
+input, rejected playlist, or invalid sink) end `Run` with
+the error rather than being retried with backoff, so the CLI exits with
+`EX_CONFIG` (78) and systemd leaves the service stopped instead of looping.
 
 In the current always-on mode, pipeline failures retry with capped
 exponential backoff. The production

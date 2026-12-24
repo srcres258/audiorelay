@@ -24,7 +24,9 @@ for the state machine and operational requirements.
 Go now owns all HTTP(S) HLS playlist, segment, key and initialisation-segment
 requests; its rolling cache keeps ffmpeg alive during a brief origin outage.
 The first implementation intentionally rejects DRM, LL-HLS parts, implicit
-byte ranges and non-HLS HTTP inputs (which retain the old direct ffmpeg path).
+byte ranges and non-HLS HTTP inputs; HTTP(S) sources must provide an HLS playlist
+so ffmpeg never connects directly to the origin. Non-HTTP protocols may still
+use the direct ffmpeg path.
 Standard library TLS still has a Go, rather than Chrome, ClientHello
 fingerprint; see [docs/upstream-fetch.md](docs/upstream-fetch.md) for the
 boundary and next steps.

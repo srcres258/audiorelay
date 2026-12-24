@@ -6,9 +6,9 @@ package hlsfetch
 import "errors"
 
 var (
-	// ErrNotHLS means an HTTP(S) input did not contain an HLS playlist. The
-	// relay uses it to retain the existing direct-input behaviour for a
-	// progressive stream.
+	// ErrNotHLS means the input did not contain an HLS playlist. HTTP(S)
+	// inputs are rejected by the relay instead of being passed directly to
+	// ffmpeg; non-HTTP protocols may retain their direct-input behaviour.
 	ErrNotHLS = errors.New("input is not an HLS playlist")
 
 	// ErrPermanent marks a source that cannot become usable without changing

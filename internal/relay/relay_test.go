@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/srcres258/audiorelay/internal/config"
+	"github.com/srcres258/audiorelay/internal/hlsfetch"
 	"github.com/srcres258/audiorelay/internal/pipeline"
 )
 
@@ -89,6 +91,32 @@ func TestRunMapsConfigAndStopsOnCancellation(t *testing.T) {
 	case <-p.stopped:
 	case <-time.After(time.Second):
 		t.Fatal("pipeline Stop() was not called")
+	}
+}
+
+func TestRunRejectsNonHLSHTTPInput(t *testing.T) {
+	t.Parallel()
+
+	feed := &fakeInputFeed{startErr: hlsfetch.ErrNotHLS}
+	backend := &fakeBackend{}
+	factory := func(string, *slog.Logger) (inputFeed, error) { return feed, nil }
+	relay, err := newWithPolicyAndLoggerAndFeedFactory(testConfig(), backend, testPolicy(), slog.Default(), factory)
+	if err != nil {
+		t.Fatalf("new relay: %v", err)
+	}
+
+	err = relay.Run(context.Background())
+	if !errors.Is(err, pipeline.ErrPermanent) {
+		t.Fatalf("Run() error = %v, want pipeline.ErrPermanent", err)
+	}
+	if !strings.Contains(err.Error(), "direct ffmpeg HTTP requests are disabled") {
+		t.Errorf("Run() error = %v, want direct HTTP fallback explanation", err)
+	}
+	if got := len(backend.specs()); got != 0 {
+		t.Errorf("backend New() calls = %d, want 0", got)
+	}
+	if got := feed.stopCount(); got != 1 {
+		t.Errorf("feed Stop() calls = %d, want 1", got)
 	}
 }
 
@@ -325,7 +353,8 @@ func (b *fakeBackend) specs() []pipeline.Spec {
 }
 
 type fakeInputFeed struct {
-	url string
+	url      string
+	startErr error
 
 	mu     sync.Mutex
 	starts int
@@ -336,7 +365,7 @@ func (f *fakeInputFeed) Start(context.Context) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.starts++
-	return f.url, nil
+	return f.url, f.startErr
 }
 
 func (f *fakeInputFeed) Stop(context.Context) error {

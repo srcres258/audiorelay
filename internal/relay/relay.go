@@ -11,7 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/srcres258/audiorelay/internal/config"
@@ -185,9 +187,13 @@ func (r *Relay) runAlwaysOn(ctx context.Context) error {
 			feed, input, err = r.startFeed(ctx)
 			if errors.Is(err, hlsfetch.ErrNotHLS) {
 				feed = nil
-				input = r.cfg.Input
-				feedDisabled = true
-				err = nil
+				if isHTTPInput(r.cfg.Input) {
+					err = permanentNonHLSHTTPError(err)
+				} else {
+					input = r.cfg.Input
+					feedDisabled = true
+					err = nil
+				}
 			}
 			if err != nil {
 				r.logger.Error("upstream HLS feed start failed", "error", err)
@@ -259,6 +265,18 @@ func (r *Relay) runAlwaysOn(ctx context.Context) error {
 
 func newHLSFeed(input string, logger *slog.Logger) (inputFeed, error) {
 	return hlsfetch.New(input, hlsfetch.Options{Logger: logger})
+}
+
+func isHTTPInput(input string) bool {
+	parsed, err := url.Parse(input)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(parsed.Scheme, "http") || strings.EqualFold(parsed.Scheme, "https")
+}
+
+func permanentNonHLSHTTPError(err error) error {
+	return fmt.Errorf("%w: HTTP(S) input is not an HLS playlist; direct ffmpeg HTTP requests are disabled: %w", pipeline.ErrPermanent, err)
 }
 
 func (r *Relay) startFeed(ctx context.Context) (inputFeed, string, error) {

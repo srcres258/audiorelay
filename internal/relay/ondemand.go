@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/srcres258/audiorelay/internal/config"
+	"github.com/srcres258/audiorelay/internal/hlsfetch"
 	"github.com/srcres258/audiorelay/internal/pipeline"
 )
 
@@ -72,83 +73,106 @@ func (r *Relay) runOnDemand(ctx context.Context, backend onDemandBackend) error 
 	)
 
 	r.logger.Info("listener-aware relay started", "idle_stop_delay", idleDelay, "listener_poll_interval", pollInterval)
-	poll := func() {
+
+	// shutdown releases the active pipeline and dormant producer before the
+	// deferred source stop closes the persistent mount.
+	shutdown := func() {
+		if active != nil {
+			if err := r.stopOnDemandActive(active, feed); err != nil {
+				r.logger.Error("active pipeline cleanup failed", "error", err)
+			}
+			active = nil
+			activeDone = nil
+			feed = nil
+		}
+		if silence != nil {
+			if err := silence.Stop(context.Background()); err != nil {
+				r.logger.Error("dormant silence producer stop failed", "error", err)
+			}
+			silence = nil
+			silenceDone = nil
+		}
+	}
+	defer shutdown()
+
+	poll := func() error {
 		count, pollErr := status.ListenerCount(ctx)
 		if pollErr != nil {
 			r.logger.Warn("Icecast listener status unavailable; retaining current state", "error", pollErr)
-			return
+			return nil
 		}
 		r.logger.Debug("Icecast listener count", "listeners", count)
 		if count > 0 {
 			zeroSince = time.Time{}
 			if active == nil && time.Now().Before(retryAfter) {
-				return
+				return nil
 			}
 			if active == nil {
 				if silence != nil {
 					if err := silence.Stop(context.Background()); err != nil {
 						r.logger.Warn("stop dormant silence producer failed", "error", err)
-						return
+						return nil
 					}
 					silence = nil
 					silenceDone = nil
 				}
 				if err := r.startOnDemandActive(ctx, backend, source, &spec, &feed, &active); err != nil {
+					if errors.Is(err, pipeline.ErrPermanent) {
+						return fmt.Errorf("start active upstream: %w", err)
+					}
 					r.logger.Warn("active upstream start failed; retaining silent mount", "error", err)
-					silence, err = startSilence(ctx, backend, spec, source)
-					if err != nil {
-						return
+					var restartErr error
+					silence, restartErr = startSilence(ctx, backend, spec, source)
+					if restartErr != nil {
+						return fmt.Errorf("restart dormant silence producer: %w", restartErr)
 					}
 					silenceDone = waitPipeline(silence)
 					retryAfter = time.Now().Add(backoff)
 					backoff = nextBackoff(backoff, r.policy.maxBackoff)
-					return
+					return nil
 				}
 				activeDone = waitPipeline(active)
 				r.logger.Info("active upstream started")
 			}
-			return
+			return nil
 		}
 
 		if active == nil {
-			return
+			return nil
 		}
 		if zeroSince.IsZero() {
 			zeroSince = time.Now()
 			r.logger.Info("no Icecast listeners; starting idle grace timer", "delay", idleDelay)
-			return
+			return nil
 		}
 		if time.Since(zeroSince) < idleDelay {
-			return
+			return nil
 		}
 		if err := r.stopOnDemandActive(active, feed); err != nil {
 			r.logger.Error("stop active upstream failed", "error", err)
-			return
+			return nil
 		}
 		active = nil
 		activeDone = nil
 		feed = nil
 		silence, err = startSilence(ctx, backend, spec, source)
 		if err != nil {
-			return
+			return fmt.Errorf("restart dormant silence producer: %w", err)
 		}
 		silenceDone = waitPipeline(silence)
 		zeroSince = time.Time{}
 		backoff = r.policy.initialBackoff
 		r.logger.Info("upstream stopped after idle grace; silent mount retained")
+		return nil
 	}
 
 	// Poll immediately so the first listener does not wait for a full interval.
-	poll()
+	if err := poll(); err != nil {
+		return err
+	}
 	for {
 		select {
 		case <-ctx.Done():
-			if active != nil {
-				_ = r.stopOnDemandActive(active, feed)
-			}
-			if silence != nil {
-				_ = silence.Stop(context.Background())
-			}
 			return nil
 		case err := <-sourceDone:
 			if ctx.Err() != nil {
@@ -170,6 +194,9 @@ func (r *Relay) runOnDemand(ctx context.Context, backend onDemandBackend) error 
 			if active == nil {
 				continue
 			}
+			if errors.Is(err, pipeline.ErrPermanent) {
+				return fmt.Errorf("active pipeline failed: %w", err)
+			}
 			if err != nil && !errors.Is(err, context.Canceled) {
 				r.logger.Warn("active pipeline exited; returning to silent mount", "error", err)
 			}
@@ -188,7 +215,9 @@ func (r *Relay) runOnDemand(ctx context.Context, backend onDemandBackend) error 
 			retryAfter = time.Now().Add(backoff)
 			backoff = nextBackoff(backoff, r.policy.maxBackoff)
 		case <-ticker.C:
-			poll()
+			if err := poll(); err != nil {
+				return err
+			}
 		}
 	}
 }
@@ -209,6 +238,14 @@ func (r *Relay) startOnDemandActive(ctx context.Context, backend onDemandBackend
 	var input string
 	if r.feedFactory != nil {
 		*feed, input, err = r.startFeed(ctx)
+		if errors.Is(err, hlsfetch.ErrNotHLS) {
+			if isHTTPInput(r.cfg.Input) {
+				return permanentNonHLSHTTPError(err)
+			}
+			*feed = nil
+			input = r.cfg.Input
+			err = nil
+		}
 		if err != nil {
 			return err
 		}

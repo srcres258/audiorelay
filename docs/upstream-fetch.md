@@ -61,9 +61,10 @@ type Feed interface {
 }
 ```
 
-The relay selects a feed when the configured input is an `http`/`https`
-playlist; other inputs keep the current direct behaviour until the passthrough
-path described below exists.
+The relay requires every `http`/`https` input to be an HLS playlist and selects
+a Go fetch feed for it. A non-HLS HTTP(S) response is a permanent configuration
+error rather than a fallback to direct ffmpeg access, so ffmpeg never connects
+directly to an HTTP origin. Non-HTTP inputs may retain the direct behaviour.
 
 ## Playlist model
 
@@ -242,10 +243,8 @@ decodable and its bitrate stays in the expected range.
 
 ## Open questions
 
-1. Keep a passthrough path for progressive (non-HLS) HTTP inputs, or require
-   HLS for the Go fetch layer?
-2. Default cache window and byte cap for low-memory boards.
-3. Whether low-latency HLS (`EXT-X-PART`) is worth supporting for latency.
-4. Whether the dormant silence encoder should eventually be replaced by a
+1. Default cache window and byte cap for low-memory boards.
+2. Whether low-latency HLS (`EXT-X-PART`) is worth supporting for latency.
+3. Whether the dormant silence encoder should eventually be replaced by a
    native Go Ogg Opus producer; the current implementation uses a separately
    supervised low-cost ffmpeg encoder.
