@@ -2,6 +2,8 @@ package hlsfetch
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net/http"
@@ -12,6 +14,58 @@ import (
 	"testing"
 	"time"
 )
+
+func TestBrowserClientUsesChromeTLSAndHTTP2(t *testing.T) {
+	t.Parallel()
+
+	var hello *tls.ClientHelloInfo
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("HTTP protocol = %s, want HTTP/2", r.Proto)
+		}
+		if r.TLS == nil || r.TLS.NegotiatedProtocol != "h2" {
+			t.Errorf("negotiated protocol = %v, want h2", r.TLS)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.EnableHTTP2 = true
+	server.TLS = &tls.Config{
+		GetConfigForClient: func(info *tls.ClientHelloInfo) (*tls.Config, error) {
+			hello = info
+			return nil, nil
+		},
+	}
+	server.StartTLS()
+	defer server.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	client, err := newBrowserClientWithRootCAs(roots)
+	if err != nil {
+		t.Fatalf("newBrowserClientWithRootCAs() error = %v", err)
+	}
+	response, err := client.Get(server.URL)
+	if err != nil {
+		t.Fatalf("client.Get() error = %v", err)
+	}
+	response.Body.Close()
+
+	if hello == nil {
+		t.Fatal("server did not receive ClientHello information")
+	}
+	if !hasGREASECipher(hello.CipherSuites) {
+		t.Errorf("ClientHello cipher suites = %v, want a GREASE value", hello.CipherSuites)
+	}
+}
+
+func hasGREASECipher(ciphers []uint16) bool {
+	for _, cipher := range ciphers {
+		if cipher&0x0f0f == 0x0a0a {
+			return true
+		}
+	}
+	return false
+}
 
 func TestParsePlaylistSelectsVariantAndParsesMedia(t *testing.T) {
 	t.Parallel()

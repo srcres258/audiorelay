@@ -175,19 +175,21 @@ agree; a mismatch is a stronger signal than a missing header.
 The fetcher accepts an injected HTTP client, so the transport and fingerprint
 strategy can change without touching playlist or cache logic:
 
-- Current implementation: standard library, `ForceAttemptHTTP2` with ALPN
-  `h2,http/1.1`. This removes the ffmpeg signature but keeps Go's ClientHello,
-  which lacks GREASE and differs in extension order, so JA3/JA4 still separate
-  it from Chrome.
-- Later option: `refraction-networking/utls` with a Chrome ClientHello behind
-  the same interface. That adds two dependencies (`utls`, `x/net/http2`), a
-  `vendorHash` in `nix/package.nix`, and a maintenance duty to track Chrome
-  versions.
+- Current implementation: uTLS `HelloChrome_131` supplies a Chrome-shaped
+  ClientHello, including GREASE and the Chrome 131 extension/cipher ordering.
+  The standard `net/http` transport still owns connection pooling and HTTP/2,
+  with ALPN `h2,http/1.1`. The Chrome preset must be updated together with the
+  UA and `sec-ch-ua` major version when the target browser version changes.
+- Direct HTTPS connections use the uTLS dialer. HTTPS connections established
+  through `net/http`'s CONNECT proxy path still use the standard-library TLS
+  handshake because that path does not expose a custom post-CONNECT dialer;
+  proxy-specific shaping needs a separate transport implementation.
 
 Accepted residue: Go's HTTP/2 `SETTINGS` and `WINDOW_UPDATE` sequence differs
 from Chrome's. Matching it would mean writing the frame layer, which is out of
 scope. The realistic goal is "not obviously a recorder", not "bit-identical to
-Chrome".
+Chrome". uTLS also adds third-party modules and requires the Nix build's
+`vendorHash` to be kept current.
 
 ### What this cannot do
 
@@ -237,9 +239,8 @@ decodable and its bitrate stays in the expected range.
    dormant mode after two minutes without listeners, while a persistent
    Icecast source publishes silence and wakes the real feed when a listener
    appears.
-4. TLS fingerprint behind the same client boundary, if measurement shows the
-   remaining Go ClientHello signature matters.
-5. Replaceable egress (proxy/tunnel) for transport-level blocking.
+4. Replaceable egress (proxy/tunnel) for transport-level blocking, including
+   a proxy-aware uTLS transport if HTTPS proxying is required.
 
 ## Open questions
 

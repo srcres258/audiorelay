@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -105,7 +106,7 @@ type Options struct {
 
 // New constructs a feed for an HTTP(S) HLS input. It does no network I/O until
 // Start. The supplied client is intended for tests; production callers use the
-// browser-shaped standard-library client returned by newBrowserClient.
+// browser-shaped client returned by newBrowserClient.
 func New(input string, options Options) (*Feed, error) {
 	sourceURL, err := url.Parse(input)
 	if err != nil {
@@ -735,22 +736,30 @@ func randomToken() (string, error) {
 }
 
 func newBrowserClient() (*http.Client, error) {
+	return newBrowserClientWithRootCAs(nil)
+}
+
+func newBrowserClientWithRootCAs(rootCAs *x509.CertPool) (*http.Client, error) {
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		return nil, fmt.Errorf("create HLS cookie jar: %w", err)
 	}
+	sessionCache := utlsSessionCache()
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: defaultConnectTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		DialTLSContext:        (browserTLSDialer{rootCAs: rootCAs, sessionCache: sessionCache}).dialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          4,
 		MaxIdleConnsPerHost:   2,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   defaultConnectTimeout,
 		ResponseHeaderTimeout: defaultConnectTimeout,
+		// This config is used only for HTTPS connections established through a
+		// proxy; direct HTTPS connections use browserTLSDialer above.
 		TLSClientConfig: &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			ClientSessionCache: tls.NewLRUClientSessionCache(4),
+			MinVersion: tls.VersionTLS12,
+			NextProtos: []string{"h2", "http/1.1"},
 		},
 	}
 	return &http.Client{Transport: transport, Jar: jar}, nil

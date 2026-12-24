@@ -14,10 +14,10 @@ buildGoModule {
 
   subPackages = [ "cmd/audiorelay" ];
 
-  # go.mod currently has no third-party dependencies, so no vendor hash is
-  # needed. Replace with `vendorHash = lib.fakeHash;` once deps are added and
-  # let Nix report the real value.
-  vendorHash = null;
+  # uTLS provides the Chrome-shaped ClientHello used by the HLS fetch layer.
+  # Keep this hash in sync with go.mod when dependency versions change.
+  proxyVendor = true;
+  vendorHash = "sha256-poOtwfjBgc04O27LHljhDMCUHk8fOt578Jv6K8drAHQ=";
 
   # The Go code does not link against libav/libopus yet, so cgo stays off.
   env.CGO_ENABLED = "0";
