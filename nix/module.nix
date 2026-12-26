@@ -22,7 +22,6 @@ let
     (toString cfg.sampleRate)
     "-log-level"
     cfg.logLevel
-    "-source-password-file"
     "-idle-stop-delay"
     cfg.idleStopDelay
     "-listener-poll-interval"
@@ -154,7 +153,8 @@ in
       # service environment. The password itself is never in the generated
       # unit, process command line, Nix store, or application logs.
       script = ''
-        exec ${lib.escapeShellArgs command} "$CREDENTIALS_DIRECTORY/source-password"
+        exec ${lib.escapeShellArgs command} \
+          -source-password-file "$CREDENTIALS_DIRECTORY/source-password"
       '';
 
       serviceConfig = {
