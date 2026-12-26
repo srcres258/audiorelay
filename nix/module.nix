@@ -27,7 +27,8 @@ let
     cfg.idleStopDelay
     "-listener-poll-interval"
     cfg.listenerPollInterval
-  ] ++ lib.optionals (cfg.icecastStatusURL != null) [
+  ]
+  ++ lib.optionals (cfg.icecastStatusURL != null) [
     "-icecast-status-url"
     cfg.icecastStatusURL
   ];
