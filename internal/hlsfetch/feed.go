@@ -55,6 +55,8 @@ type Feed struct {
 	bytes          int64
 	nextResourceID uint64
 	lastError      error
+	lastSegmentAt  time.Time
+	lastFetchDelay time.Duration
 	reloads        uint64
 	retries        uint64
 	started        bool
@@ -71,11 +73,12 @@ type cachedSegment struct {
 	body []byte
 	// extension is retained solely for ffmpeg's HLS URL safety filter. The
 	// body still comes only from the completed in-memory cache.
-	extension string
-	keyID     string
-	keyLine   string
-	mapID     string
-	mapLine   string
+	extension  string
+	keyID      string
+	keyLine    string
+	mapID      string
+	mapLine    string
+	fetchDelay time.Duration
 }
 
 type cachedResource struct {
@@ -94,6 +97,12 @@ type Stats struct {
 	Reloads        uint64
 	Retries        uint64
 	LastError      string
+	// LastSegmentAt is when a new complete segment was last cached. A
+	// successful playlist reload without new media does not reset it.
+	LastSegmentAt time.Time
+	// LastFetchDelay measures the last completed media segment request,
+	// including HTTP retries. It does not include playlist reload time.
+	LastFetchDelay time.Duration
 }
 
 // Options tunes bounds for a Feed. Zero values select the production defaults.
@@ -229,6 +238,8 @@ func (f *Feed) Stats() Stats {
 		TargetDuration: f.targetDuration,
 		Reloads:        f.reloads,
 		Retries:        f.retries,
+		LastSegmentAt:  f.lastSegmentAt,
+		LastFetchDelay: f.lastFetchDelay,
 	}
 	if f.lastError != nil {
 		stats.LastError = f.lastError.Error()
@@ -359,6 +370,7 @@ func (f *Feed) fetchSegment(ctx context.Context, segment upstreamSegment) (*cach
 	if err != nil {
 		return nil, err
 	}
+	started := time.Now()
 	body, err := f.get(ctx, segment.uri, "segment", segment.byteRange)
 	if err != nil {
 		return nil, err
@@ -374,6 +386,7 @@ func (f *Feed) fetchSegment(ctx context.Context, segment upstreamSegment) (*cach
 		keyLine:         localResourceLine(segment.key, keyID),
 		mapID:           mapID,
 		mapLine:         localResourceLine(segment.initialization, mapID),
+		fetchDelay:      time.Since(started),
 	}, nil
 }
 
@@ -455,6 +468,8 @@ func (f *Feed) addSegment(segment *cachedSegment) {
 	f.segments = append(f.segments, segment)
 	f.segmentBySeq[segment.sequence] = segment
 	f.bytes += int64(len(segment.body))
+	f.lastSegmentAt = time.Now()
+	f.lastFetchDelay = segment.fetchDelay
 	for len(f.segments) > f.cacheSegments || (f.bytes > f.cacheBytes && len(f.segments) > 1) {
 		oldest := f.segments[0]
 		f.segments = f.segments[1:]

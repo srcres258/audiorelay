@@ -303,7 +303,7 @@ func (r *Relay) startFeed(ctx context.Context) (inputFeed, string, error) {
 // feedStats avoids making observability a requirement of the tiny lifecycle
 // interface used by tests. The production hlsfetch.Feed exposes it.
 func feedStats(feed inputFeed) hlsfetch.Stats {
-	if concrete, ok := feed.(*hlsfetch.Feed); ok {
+	if concrete, ok := feed.(interface{ Stats() hlsfetch.Stats }); ok {
 		return concrete.Stats()
 	}
 	return hlsfetch.Stats{}

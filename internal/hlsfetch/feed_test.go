@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -220,6 +221,35 @@ func TestFeedServesOnlyCompleteCachedSegmentsAndBrowserHeaders(t *testing.T) {
 	}
 	if got := feed.Stats(); got.CachedSegments != 2 || got.CachedBytes == 0 {
 		t.Errorf("Stats() = %#v, want two non-empty cached segments", got)
+	}
+}
+
+func TestFeedTracksLastNewSegmentAcrossUnchangedReloads(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/live.m3u8" {
+			fmt.Fprint(w, "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1,\nsegment.ts\n")
+			return
+		}
+		_, _ = w.Write([]byte("media"))
+	}))
+	defer origin.Close()
+	feed, err := New(origin.URL+"/live.m3u8", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.refresh(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	first := feed.Stats().LastSegmentAt
+	if first.IsZero() {
+		t.Fatal("new cached segment did not update LastSegmentAt")
+	}
+	if err := feed.refresh(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	stats := feed.Stats()
+	if !stats.LastSegmentAt.Equal(first) || stats.Reloads != 2 {
+		t.Errorf("unchanged reload changed media freshness: %+v", stats)
 	}
 }
 

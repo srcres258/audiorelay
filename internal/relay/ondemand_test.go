@@ -284,6 +284,166 @@ func TestRunOnDemandStopsAfterIdleGraceAndWakesAgain(t *testing.T) {
 	}
 }
 
+func TestRunOnDemandReconnectsMissingMount(t *testing.T) {
+	var mu sync.Mutex
+	present := true
+	uploads := 0
+	statusReads := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			mu.Lock()
+			uploads++
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.Copy(io.Discard, r.Body)
+		case http.MethodGet:
+			mu.Lock()
+			statusReads++
+			visible := present
+			mu.Unlock()
+			if visible {
+				fmt.Fprint(w, `{"icestats":{"source":{"mount":"/tv.opus","listeners":0}}}`)
+			} else {
+				fmt.Fprint(w, `{"icestats":{}}`)
+			}
+		}
+	}))
+	defer server.Close()
+	cfg, _ := onDemandTestConfig(t, server)
+	calls := []string{}
+	backend := &onDemandFakeBackend{calls: &calls, mu: &mu}
+	r, err := newWithPolicy(cfg, backend, testPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- r.runOnDemand(ctx, backend) }()
+	waitForUploads := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			got := uploads
+			mu.Unlock()
+			if got >= want {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("source uploads did not reach %d", want)
+	}
+	waitForUploads(1)
+	// Ensure a successful status poll has seen the mount before removing it.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		seen := statusReads > 1
+		mu.Unlock()
+		if seen {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	if statusReads < 2 {
+		mu.Unlock()
+		t.Fatal("status was not polled")
+	}
+	present = false
+	mu.Unlock()
+	waitForUploads(2)
+	cancel()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Errorf("runOnDemand() = %v, want nil", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("relay did not stop")
+	}
+}
+
+type healthFeed struct {
+	fakeInputFeed
+	stats hlsfetch.Stats
+}
+
+func (f *healthFeed) Stats() hlsfetch.Stats { return f.stats }
+
+func TestRunOnDemandRestartsStaleHLSFeed(t *testing.T) {
+	server, _ := newOnDemandStatusServer(t, 1)
+	cfg, _ := onDemandTestConfig(t, server)
+	var mu sync.Mutex
+	calls := []string{}
+	backend := &onDemandFakeBackend{calls: &calls, mu: &mu}
+	stale := &healthFeed{fakeInputFeed: fakeInputFeed{url: "http://127.0.0.1:12345/first/index.m3u8"}, stats: hlsfetch.Stats{TargetDuration: time.Second, LastSegmentAt: time.Now().Add(-time.Minute)}}
+	fresh := &healthFeed{fakeInputFeed: fakeInputFeed{url: "http://127.0.0.1:12345/second/index.m3u8"}, stats: hlsfetch.Stats{TargetDuration: time.Second, LastSegmentAt: time.Now()}}
+	feeds := 0
+	r, err := newWithPolicyAndLoggerAndFeedFactory(cfg, backend, testPolicy(), slog.Default(), func(string, *slog.Logger) (inputFeed, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		feeds++
+		if feeds == 1 {
+			return stale, nil
+		}
+		return fresh, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- r.runOnDemand(ctx, backend) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if fresh.startCount() > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Errorf("runOnDemand() = %v, want nil", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("relay did not stop")
+	}
+	if stale.stopCount() != 1 || fresh.startCount() != 1 {
+		t.Errorf("stale feed stops = %d, fresh feed starts = %d; want 1 each", stale.stopCount(), fresh.startCount())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) < 4 { // silence, active, silence, active
+		t.Errorf("backend calls = %v, want active restart through silence", calls)
+	}
+}
+
+func TestStaleFeedThreshold(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name  string
+		stats hlsfetch.Stats
+		stale bool
+		limit time.Duration
+	}{
+		{"no stats", hlsfetch.Stats{}, false, 15 * time.Second},
+		{"brief gap", hlsfetch.Stats{TargetDuration: 2 * time.Second, LastSegmentAt: now.Add(-10 * time.Second)}, false, 15 * time.Second},
+		{"long gap", hlsfetch.Stats{TargetDuration: 2 * time.Second, LastSegmentAt: now.Add(-16 * time.Second)}, true, 15 * time.Second},
+		{"long segment", hlsfetch.Stats{TargetDuration: 10 * time.Second, LastSegmentAt: now.Add(-20 * time.Second)}, false, 30 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stale, _, limit := staleFeed(tc.stats, now)
+			if stale != tc.stale || limit != tc.limit {
+				t.Errorf("staleFeed() = %v, %v; want %v, %v", stale, limit, tc.stale, tc.limit)
+			}
+		})
+	}
+}
+
 type onDemandFakeBackend struct {
 	calls         *[]string
 	mu            *sync.Mutex

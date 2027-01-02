@@ -61,19 +61,26 @@ func NewIcecastListenerMonitor(output, statusURL string) (*IcecastListenerMonito
 // mount. A missing mount is treated as zero; transport and parse failures are
 // returned so callers can retain the active stream conservatively.
 func (m *IcecastListenerMonitor) ListenerCount(ctx context.Context) (int, error) {
+	count, _, err := m.MountStatus(ctx)
+	return count, err
+}
+
+// MountStatus distinguishes a mount with zero listeners from a missing mount.
+// Missing mounts hand 404 to clients and require a new source connection.
+func (m *IcecastListenerMonitor) MountStatus(ctx context.Context) (int, bool, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, m.url, nil)
 	if err != nil {
-		return 0, fmt.Errorf("create Icecast status request: %w", err)
+		return 0, false, fmt.Errorf("create Icecast status request: %w", err)
 	}
 	request.Header.Set("Accept", "application/json")
 
 	response, err := m.client.Do(request)
 	if err != nil {
-		return 0, fmt.Errorf("request Icecast status: %w", err)
+		return 0, false, fmt.Errorf("request Icecast status: %w", err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return 0, fmt.Errorf("Icecast status request failed: %s", response.Status)
+		return 0, false, fmt.Errorf("Icecast status request failed: %s", response.Status)
 	}
 
 	var envelope struct {
@@ -82,9 +89,9 @@ func (m *IcecastListenerMonitor) ListenerCount(ctx context.Context) (int, error)
 		} `json:"icestats"`
 	}
 	if err := json.NewDecoder(response.Body).Decode(&envelope); err != nil {
-		return 0, fmt.Errorf("decode Icecast status: %w", err)
+		return 0, false, fmt.Errorf("decode Icecast status: %w", err)
 	}
-	return listenerCountForMount(envelope.IceStats.Source, m.mount)
+	return mountStatusForMount(envelope.IceStats.Source, m.mount)
 }
 
 type icecastSourceStatus struct {
@@ -94,44 +101,49 @@ type icecastSourceStatus struct {
 }
 
 func listenerCountForMount(raw json.RawMessage, mount string) (int, error) {
+	count, _, err := mountStatusForMount(raw, mount)
+	return count, err
+}
+
+func mountStatusForMount(raw json.RawMessage, mount string) (int, bool, error) {
 	if len(raw) == 0 || string(raw) == "null" {
-		return 0, nil
+		return 0, false, nil
 	}
 	if raw[0] == '[' {
 		var sources []icecastSourceStatus
 		if err := json.Unmarshal(raw, &sources); err != nil {
-			return 0, fmt.Errorf("decode Icecast sources: %w", err)
+			return 0, false, fmt.Errorf("decode Icecast sources: %w", err)
 		}
 		for _, source := range sources {
 			if sourceMountMatches(source, mount) {
-				return nonNegativeListeners(source.Listeners), nil
+				return nonNegativeListeners(source.Listeners), true, nil
 			}
 		}
-		return 0, nil
+		return 0, false, nil
 	}
 
 	var source icecastSourceStatus
 	if err := json.Unmarshal(raw, &source); err != nil {
-		return 0, fmt.Errorf("decode Icecast source: %w", err)
+		return 0, false, fmt.Errorf("decode Icecast source: %w", err)
 	}
 	if source.Mount != "" || source.ListenURL != "" {
 		if sourceMountMatches(source, mount) {
-			return nonNegativeListeners(source.Listeners), nil
+			return nonNegativeListeners(source.Listeners), true, nil
 		}
-		return 0, nil
+		return 0, false, nil
 	}
 
 	// Some Icecast versions expose one source as an object keyed by mount.
 	var keyed map[string]icecastSourceStatus
 	if err := json.Unmarshal(raw, &keyed); err != nil {
-		return 0, fmt.Errorf("decode keyed Icecast sources: %w", err)
+		return 0, false, fmt.Errorf("decode keyed Icecast sources: %w", err)
 	}
 	for key, item := range keyed {
 		if key == mount || strings.TrimPrefix(key, "/") == strings.TrimPrefix(mount, "/") {
-			return nonNegativeListeners(item.Listeners), nil
+			return nonNegativeListeners(item.Listeners), true, nil
 		}
 	}
-	return 0, nil
+	return 0, false, nil
 }
 
 func sourceMountMatches(source icecastSourceStatus, mount string) bool {

@@ -441,6 +441,9 @@ func buildSilenceArgs(spec Spec) []string {
 		"-nostdin",
 		"-loglevel", "warning",
 		"-f", "lavfi",
+		// A generated source has no natural pacing. Without -re it floods
+		// the persistent Icecast upload and accumulates stale audio.
+		"-re",
 		"-i", "anullsrc=r=48000:cl=stereo",
 		"-vn",
 		"-c:a", "libopus",

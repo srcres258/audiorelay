@@ -11,13 +11,17 @@ and CI. Permanent failures, such as invalid Icecast credentials or an
 upstream HTTP 4xx that prevents opening the input, stop instead of retrying.
 Structured logs are emitted to stderr and can be filtered with `-log-level`.
 
-Known gaps: listeners are disconnected whenever the pipeline restarts and
-players such as VLC for Android do not reconnect automatically. The relay
-currently starts the upstream fetch and transcoder regardless of listener
-count. The listener-aware on-demand lifecycle is now implemented: the Icecast mount
-stays alive with a valid silent Ogg Opus source, the real upstream starts when
-a listener appears, and upstream fetching stops after a configurable idle grace
-period (default two minutes). See
+The listener-aware on-demand lifecycle keeps the Icecast mount alive with a
+real-time silent Ogg Opus source. The upstream starts when a listener appears
+and stops after an idle grace period (default two minutes). HLS media freshness
+is checked on each listener poll: if no new segment arrives for the greater of
+15 seconds or three target durations, the relay switches to silence and
+restarts the feed and encoder. If the Icecast status endpoint repeatedly reports
+the mount missing, the source session is rebuilt (after a brief startup grace).
+Icecast does not expose individual client HTTP 404s in its status JSON; a
+missing mount is the detectable proxy. Existing client connections can still
+be interrupted by a lost Icecast source connection, and long upstream outages
+cannot be turned into real audio. See
 [docs/architecture.md](docs/architecture.md#listener-aware-upstream-lifecycle)
 for the state machine and operational requirements.
 

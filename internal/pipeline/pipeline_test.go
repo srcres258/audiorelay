@@ -45,6 +45,15 @@ func TestBuildFFmpegArgs(t *testing.T) {
 	}
 }
 
+func TestSilenceIsPacedAtRealTime(t *testing.T) {
+	args := buildSilenceArgs(testSpec())
+	input := slices.Index(args, "-i")
+	pace := slices.Index(args, "-re")
+	if pace < 0 || input < 0 || pace >= input {
+		t.Errorf("silence input must be paced before -i: %v", args)
+	}
+}
+
 func TestBuildFFmpegArgsPutsNetworkOptionsBeforeInput(t *testing.T) {
 	t.Parallel()
 

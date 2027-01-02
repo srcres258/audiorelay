@@ -18,7 +18,28 @@ type onDemandBackend interface {
 	NewSilenceWithPublisher(pipeline.Spec, pipeline.Publisher) (pipeline.Pipeline, error)
 }
 
+// runOnDemand retries lost Icecast source sessions, including a missing mount
+// that would otherwise leave new clients receiving 404 indefinitely.
 func (r *Relay) runOnDemand(ctx context.Context, backend onDemandBackend) error {
+	backoff := r.policy.initialBackoff
+	for ctx.Err() == nil {
+		err := r.runOnDemandSession(ctx, backend)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if errors.Is(err, pipeline.ErrPermanent) {
+			return err
+		}
+		r.logger.Warn("reconnecting Icecast source", "error", err, "backoff", backoff)
+		if waitForRestart(ctx, backoff) != nil {
+			return nil
+		}
+		backoff = nextBackoff(backoff, r.policy.maxBackoff)
+	}
+	return nil
+}
+
+func (r *Relay) runOnDemandSession(ctx context.Context, backend onDemandBackend) error {
 	status, err := pipeline.NewIcecastListenerMonitor(r.cfg.Output, r.cfg.IcecastStatusURL)
 	if err != nil {
 		return fmt.Errorf("create Icecast listener monitor: %w", err)
@@ -64,12 +85,16 @@ func (r *Relay) runOnDemand(ctx context.Context, backend onDemandBackend) error 
 	defer ticker.Stop()
 
 	var (
-		active     pipeline.Pipeline
-		activeDone <-chan error
-		feed       inputFeed
-		zeroSince  time.Time
-		retryAfter time.Time
-		backoff    = r.policy.initialBackoff
+		active       pipeline.Pipeline
+		activeDone   <-chan error
+		feed         inputFeed
+		zeroSince    time.Time
+		retryAfter   time.Time
+		backoff      = r.policy.initialBackoff
+		missing      int
+		seenMount    bool
+		mountWasGone bool
+		startedAt    = time.Now()
 	)
 
 	r.logger.Info("listener-aware relay started", "idle_stop_delay", idleDelay, "listener_poll_interval", pollInterval)
@@ -96,12 +121,48 @@ func (r *Relay) runOnDemand(ctx context.Context, backend onDemandBackend) error 
 	defer shutdown()
 
 	poll := func() error {
-		count, pollErr := status.ListenerCount(ctx)
+		count, present, pollErr := status.MountStatus(ctx)
 		if pollErr != nil {
 			r.logger.Warn("Icecast listener status unavailable; retaining current state", "error", pollErr)
 			return nil
 		}
+		if !present {
+			missing++
+			if missing == 1 {
+				mountWasGone = true
+				r.logger.Warn("Icecast mount absent from status; confirming before reconnect", "seen_before", seenMount)
+			}
+			// Allow the source PUT to register before declaring the mount lost.
+			if missing >= 2 && (seenMount || time.Since(startedAt) >= 3*time.Second) {
+				return fmt.Errorf("Icecast mount missing from status for %d polls; reconnect source", missing)
+			}
+			return nil
+		}
+		missing = 0
+		seenMount = true
+		if mountWasGone {
+			r.logger.Info("Icecast mount is visible in status again")
+		}
+		mountWasGone = false
 		r.logger.Debug("Icecast listener count", "listeners", count)
+		if active != nil && feed != nil && count > 0 {
+			stats := feedStats(feed)
+			if stale, age, limit := staleFeed(stats, time.Now()); stale {
+				r.logger.Warn("upstream HLS media stalled; reconnecting feed and pipeline", "last_segment_age", age, "threshold", limit, "cached_segments", stats.CachedSegments, "last_fetch_delay", stats.LastFetchDelay, "reloads", stats.Reloads, "retries", stats.Retries)
+				if err := r.stopOnDemandActive(active, feed); err != nil {
+					r.logger.Error("stalled upstream cleanup failed", "error", err)
+				}
+				active, activeDone, feed = nil, nil, nil
+				silence, err = startSilence(ctx, backend, spec, source)
+				if err != nil {
+					return fmt.Errorf("start silence after upstream stall: %w", err)
+				}
+				silenceDone = waitPipeline(silence)
+				retryAfter = time.Now().Add(backoff)
+				backoff = nextBackoff(backoff, r.policy.maxBackoff)
+				return nil
+			}
+		}
 		if count > 0 {
 			zeroSince = time.Time{}
 			if active == nil && time.Now().Before(retryAfter) {
@@ -132,6 +193,7 @@ func (r *Relay) runOnDemand(ctx context.Context, backend onDemandBackend) error 
 					return nil
 				}
 				activeDone = waitPipeline(active)
+				backoff = r.policy.initialBackoff
 				r.logger.Info("active upstream started")
 			}
 			return nil
@@ -220,6 +282,20 @@ func (r *Relay) runOnDemand(ctx context.Context, backend onDemandBackend) error 
 			}
 		}
 	}
+}
+
+// A live playlist should yield another segment within three target durations.
+// The 15-second floor tolerates ordinary reload jitter and short CDN outages.
+func staleFeed(stats hlsfetch.Stats, now time.Time) (bool, time.Duration, time.Duration) {
+	limit := 15 * time.Second
+	if stats.TargetDuration > 0 && stats.TargetDuration*3 > limit {
+		limit = stats.TargetDuration * 3
+	}
+	if stats.LastSegmentAt.IsZero() {
+		return false, 0, limit // non-HLS inputs and feeds without health stats
+	}
+	age := now.Sub(stats.LastSegmentAt)
+	return age > limit, age, limit
 }
 
 func startSilence(ctx context.Context, backend onDemandBackend, spec pipeline.Spec, source *pipeline.IcecastSource) (pipeline.Pipeline, error) {

@@ -258,6 +258,27 @@ Cancellation stops the
 current pipeline and returns `nil`, so the CLI can distinguish operator-
 initiated stop from failure.
 
+### Active-stream health checks
+
+In listener-aware mode, the feed records the arrival time of the last *new,
+complete* HLS segment and the duration of its last fetch (including retries).
+Playlist reload success without new media does not refresh that timestamp.
+While listeners are present, each status poll compares its age against the
+larger of 15 seconds and three playlist target durations. A stale feed causes
+an active-pipeline stop, a switch to real-time silence, and a new feed/encoder
+startup after the short retry backoff. This also resets the upstream HTTP
+session. A short interruption may be audible; silence cannot restore audio
+that the origin has not published. Non-HLS inputs do not have segment health
+stats and rely on the existing ffmpeg and downstream error detection.
+
+The Icecast status poll also distinguishes a present mount with zero listeners
+from a missing mount. Two consecutive missing results after startup grace (or
+once the mount has already been seen) rebuild the source connection, even if
+its PUT has not returned an error. Network/JSON errors are not interpreted as
+missing mounts. Icecast status does not expose individual listener HTTP 404
+responses: mount disappearance is the observable signal. Rebuilding the source
+interrupts existing listeners; restoring the mount helps new clients connect.
+
 ## Configuration surface (first version)
 
 | Flag | Meaning | Default |
